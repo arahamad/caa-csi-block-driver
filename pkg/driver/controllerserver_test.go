@@ -76,3 +76,29 @@ func TestCreateSnapshotValidation(t *testing.T) {
 		t.Fatalf("expected NotFound for non-existent volume, got %v", err)
 	}
 }
+
+func TestFsTypeValidation(t *testing.T) {
+	mountCap := func(fsType string) *csi.VolumeCapability {
+		return &csi.VolumeCapability{
+			AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{FsType: fsType}},
+			AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER},
+		}
+	}
+	for fsType, ok := range map[string]bool{"": true, "ext4": true, "xfs": true, "btrfs": false, "ntfs": false} {
+		err := validateVolumeCapabilities([]*csi.VolumeCapability{mountCap(fsType)})
+		if (err == nil) != ok {
+			t.Errorf("fsType %q: err=%v, want accepted=%v", fsType, err, ok)
+		}
+	}
+
+	t.Setenv("CSI_VOLUME_STORE_DIR", t.TempDir())
+	cs := &controllerServer{store: newVolumeStore()}
+	_, err := cs.CreateVolume(context.TODO(), &csi.CreateVolumeRequest{
+		Name:               "pvc-libvirt-xfs",
+		VolumeCapabilities: []*csi.VolumeCapability{mountCap("xfs")},
+		Parameters:         map[string]string{"cloudProvider": "libvirt"},
+	})
+	if status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("libvirt xfs: got %v, want InvalidArgument", err)
+	}
+}

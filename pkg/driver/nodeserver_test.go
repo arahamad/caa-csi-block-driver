@@ -90,6 +90,21 @@ func TestRequestedFsType(t *testing.T) {
 	}
 }
 
+func TestMountInfoFsType(t *testing.T) {
+	xfs := &csi.VolumeCapability{
+		AccessType: &csi.VolumeCapability_Mount{
+			Mount: &csi.VolumeCapability_MountVolume{FsType: "xfs"},
+		},
+	}
+	if got := mountInfoFsType(xfs, map[string]string{"cloudProvider": "ibmcloud"}); got != "xfs" {
+		t.Fatalf("ibmcloud: got %q, want xfs", got)
+	}
+	// libvirt disks are formatted as ext4 on the host, whatever was requested.
+	if got := mountInfoFsType(xfs, map[string]string{"cloudProvider": "libvirt"}); got != "ext4" {
+		t.Fatalf("libvirt: got %q, want ext4", got)
+	}
+}
+
 // writeMountInfoDir creates a base64-encoded dir under rootDir with a
 // mountInfo.json inside it. Returns the dir path.
 func writeMountInfoDir(t *testing.T, rootDir, targetPath string, info *mountInfoJSON) string {

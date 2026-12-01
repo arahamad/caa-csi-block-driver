@@ -205,6 +205,145 @@ func TestSnapshotDelete(t *testing.T) {
 	}
 }
 
+func TestDeleteSnapshotRequiresOwnership(t *testing.T) {
+	const foreignNativeID = "r006-foreign-volume"
+	setup := func(t *testing.T) (*IBMCloudProvider, *fakeSession, *snapSession) {
+		p, s := snapshotTestProvider(t)
+		// A volume and snapshot this driver did not create.
+		name := "someone-elses-volume"
+		capacity := 20
+		foreign := &provider.Volume{VolumeID: foreignNativeID, Name: &name, Capacity: &capacity}
+		foreign.Tags = []string{"team:other"}
+		s.volumes = append(s.volumes, foreign)
+		addSnapshot(s, "foreign-snap", foreignNativeID)
+		if _, err := p.CreateSnapshot(context.TODO(), "pvc-src", "own-snap"); err != nil {
+			t.Fatal(err)
+		}
+		markReady(s)
+		return p, s, wrapSession(p, s)
+	}
+	nativeID := func(t *testing.T, s *fakeSession, name string) string {
+		t.Helper()
+		for _, snap := range s.snapshots {
+			if snap.Name == name {
+				return snap.SnapshotID
+			}
+		}
+		t.Fatalf("no snapshot named %s", name)
+		return ""
+	}
+
+	t.Run("foreign source volume is refused by name and by ID", func(t *testing.T) {
+		p, s, _ := setup(t)
+		for _, ref := range []string{"foreign-snap", nativeID(t, s, "foreign-snap")} {
+			if err := p.DeleteSnapshot(context.TODO(), ref); !errors.Is(err, caa.ErrInvalidParameters) {
+				t.Fatalf("delete %s: %v", ref, err)
+			}
+		}
+		if s.snapshotDeletes != 0 {
+			t.Fatalf("deleted a snapshot this driver did not create")
+		}
+	})
+
+	t.Run("owned source volume is deleted", func(t *testing.T) {
+		p, s, _ := setup(t)
+		if err := p.DeleteSnapshot(context.TODO(), "own-snap"); err != nil || s.snapshotDeletes != 1 {
+			t.Fatalf("delete: %v deletes=%d", err, s.snapshotDeletes)
+		}
+	})
+
+	t.Run("deleted source volume needs the native ID", func(t *testing.T) {
+		p, s, w := setup(t)
+		w.getVolumeErr = map[string]error{srcNativeID: notFoundErr("Code:volume_id_not_found")}
+		if err := p.DeleteSnapshot(context.TODO(), "own-snap"); !errors.Is(err, caa.ErrInvalidParameters) || s.snapshotDeletes != 0 {
+			t.Fatalf("delete by name: %v deletes=%d", err, s.snapshotDeletes)
+		}
+		if err := p.DeleteSnapshot(context.TODO(), nativeID(t, s, "own-snap")); err != nil || s.snapshotDeletes != 1 {
+			t.Fatalf("delete by ID: %v deletes=%d", err, s.snapshotDeletes)
+		}
+	})
+
+	t.Run("source lookup failure is an error", func(t *testing.T) {
+		p, s, w := setup(t)
+		failure := errors.New("denied")
+		w.getVolumeErr = map[string]error{srcNativeID: failure}
+		if err := p.DeleteSnapshot(context.TODO(), nativeID(t, s, "own-snap")); !errors.Is(err, failure) || s.snapshotDeletes != 0 {
+			t.Fatalf("delete: %v deletes=%d", err, s.snapshotDeletes)
+		}
+	})
+}
+
+// fakeSourceReader returns the source volume name IBM records on a snapshot.
+type fakeSourceReader struct {
+	names map[string]string
+	err   error
+	calls int
+}
+
+func (r *fakeSourceReader) SnapshotSourceVolumeName(id string) (string, error) {
+	r.calls++
+	return r.names[id], r.err
+}
+
+func TestFindSnapshotAfterSourceVolumeDeleted(t *testing.T) {
+	setup := func(t *testing.T) (*IBMCloudProvider, *snapSession, *fakeSourceReader, string) {
+		p, s := snapshotTestProvider(t)
+		info, err := p.CreateSnapshot(context.TODO(), "pvc-src", "snap-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		markReady(s)
+		reader := &fakeSourceReader{names: map[string]string{info.SnapshotID: "pvc-src"}}
+		p.sourceReader = reader
+		return p, wrapSession(p, s), reader, info.SnapshotID
+	}
+	gone := map[string]error{srcNativeID: notFoundErr("Code:volume_id_not_found")}
+
+	t.Run("lookup by ID uses the name IBM recorded", func(t *testing.T) {
+		p, w, _, id := setup(t)
+		w.getVolumeErr = gone
+		found, err := p.FindSnapshot(context.TODO(), id)
+		if err != nil || found == nil || found.SourceVolumeID != "pvc-src" {
+			t.Fatalf("find: %+v %v", found, err)
+		}
+	})
+
+	t.Run("lookup by name does not prove ownership", func(t *testing.T) {
+		p, w, reader, _ := setup(t)
+		w.getVolumeErr = gone
+		found, err := p.FindSnapshot(context.TODO(), "snap-1")
+		if err != nil || found == nil || found.SourceVolumeID != "" || reader.calls != 0 {
+			t.Fatalf("find: %+v %v reader calls=%d", found, err, reader.calls)
+		}
+	})
+
+	t.Run("live source volume is still used", func(t *testing.T) {
+		p, _, reader, id := setup(t)
+		found, err := p.FindSnapshot(context.TODO(), id)
+		if err != nil || found.SourceVolumeID != "pvc-src" || reader.calls != 0 {
+			t.Fatalf("find: %+v %v reader calls=%d", found, err, reader.calls)
+		}
+	})
+
+	t.Run("source volume of another driver is not attributed", func(t *testing.T) {
+		p, w, reader, id := setup(t)
+		w.fakeSession.volumes[0].Tags = []string{"team:other"}
+		found, err := p.FindSnapshot(context.TODO(), id)
+		if err != nil || found.SourceVolumeID != "" || reader.calls != 0 {
+			t.Fatalf("find: %+v %v reader calls=%d", found, err, reader.calls)
+		}
+	})
+
+	t.Run("read failure is an error", func(t *testing.T) {
+		p, w, reader, id := setup(t)
+		w.getVolumeErr = gone
+		reader.err = errors.New("denied")
+		if _, err := p.FindSnapshot(context.TODO(), id); !errors.Is(err, reader.err) {
+			t.Fatalf("find: %v", err)
+		}
+	})
+}
+
 func TestCreateVolumeFromSnapshot(t *testing.T) {
 	p, s := snapshotTestProvider(t)
 	if _, err := p.CreateSnapshot(context.TODO(), "pvc-src", "snap-1"); err != nil {

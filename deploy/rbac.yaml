@@ -80,11 +80,25 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
 ---
 # OpenShift requires explicit SCC authorization for the privileged driver and
-# node registrar containers that access kubelet and Kata host paths.
+# node registrar containers that access kubelet and Kata host paths. The rule
+# is defined here rather than bound to OpenShift's system:openshift:scc:privileged
+# ClusterRole, which does not exist on other Kubernetes distributions. Outside
+# OpenShift the rule refers to an API that is not served and grants nothing.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: caa-csi-provisioner-scc
+  namespace: caa-csi-block
+rules:
+  - apiGroups: ["security.openshift.io"]
+    resources: ["securitycontextconstraints"]
+    resourceNames: ["privileged"]
+    verbs: ["use"]
+---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: caa-csi-provisioner-privileged-scc
+  name: caa-csi-provisioner-scc
   namespace: caa-csi-block
 subjects:
   - kind: ServiceAccount
@@ -92,8 +106,8 @@ subjects:
     namespace: caa-csi-block
 roleRef:
   apiGroup: rbac.authorization.k8s.io
-  kind: ClusterRole
-  name: system:openshift:scc:privileged
+  kind: Role
+  name: caa-csi-provisioner-scc
 ---
 # The IBM Cloud provider reads the user-created ibm-cloud-credentials Secret
 # from the driver's namespace. Other providers do not use it.

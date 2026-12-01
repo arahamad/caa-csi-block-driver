@@ -109,6 +109,16 @@ func (cs *controllerServer) CreateVolume(ctx context.Context, req *csi.CreateVol
 	params := cloneParams(req.GetParameters())
 	applyTopologyParams(params, req.GetAccessibilityRequirements())
 
+	// The libvirt provider formats every disk as ext4 when it creates it.
+	if params["cloudProvider"] == "libvirt" {
+		for _, c := range req.GetVolumeCapabilities() {
+			if fsType := strings.TrimSpace(c.GetMount().GetFsType()); fsType != "" && fsType != "ext4" {
+				return nil, status.Errorf(codes.InvalidArgument,
+					"the libvirt provider formats volumes as ext4; filesystem %q is not supported", fsType)
+			}
+		}
+	}
+
 	if et := params["encrypt-type"]; et != "" {
 		if params["kbs-key-id"] == "" {
 			return nil, status.Error(codes.InvalidArgument,
@@ -117,14 +127,27 @@ func (cs *controllerServer) CreateVolume(ctx context.Context, req *csi.CreateVol
 	}
 
 	capacity := req.GetCapacityRange().GetRequiredBytes()
+	limit := req.GetCapacityRange().GetLimitBytes()
+	if capacity < 0 || limit < 0 {
+		return nil, status.Error(codes.InvalidArgument, "capacity range must not be negative")
+	}
+	if limit > 0 && capacity > limit {
+		return nil, status.Errorf(codes.InvalidArgument,
+			"required capacity %d is larger than the limit %d", capacity, limit)
+	}
 	if capacity == 0 {
 		capacity = 1073741824 // default 1 GiB
+		if limit > 0 && limit < capacity {
+			capacity = limit
+		}
 	}
 
 	if rec, err := cs.store.Load(req.GetName()); err == nil {
-		if rec.CapacityBytes != 0 && rec.CapacityBytes != capacity {
+		// Records hold the allocated size, which can be larger than the
+		// request, so any size within the requested range matches.
+		if rec.CapacityBytes != 0 && (rec.CapacityBytes < capacity || (limit > 0 && rec.CapacityBytes > limit)) {
 			return nil, status.Errorf(codes.AlreadyExists,
-				"volume %s already exists with different capacity (%d != %d)", req.GetName(), rec.CapacityBytes, capacity)
+				"volume %s already exists with capacity %d, outside the requested range", req.GetName(), rec.CapacityBytes)
 		}
 		csLogger.Printf("CreateVolume: %s already exists, returning existing", req.GetName())
 		volumeCtx := map[string]string{"cloudProvider": rec.Provider}
@@ -144,6 +167,19 @@ func (cs *controllerServer) CreateVolume(ctx context.Context, req *csi.CreateVol
 	p, err := provider.NewBlockVolumeProvider(params)
 	if err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "failed to create provider: %v", err)
+	}
+
+	// Some providers allocate more than requested (IBM Cloud has a 10 GiB
+	// minimum). Refuse before creating anything if that exceeds the limit.
+	if n, ok := p.(provider.CapacityNormalizer); ok {
+		allocated, err := n.NormalizeCapacity(capacity)
+		if err != nil {
+			return nil, status.Errorf(codes.InvalidArgument, "invalid capacity: %v", err)
+		}
+		if limit > 0 && allocated > limit {
+			return nil, status.Errorf(codes.OutOfRange,
+				"the provider allocates at least %d bytes for this request, more than the limit %d", allocated, limit)
+		}
 	}
 
 	var volInfo *provider.VolumeInfo
@@ -191,6 +227,14 @@ func (cs *controllerServer) CreateVolume(ctx context.Context, req *csi.CreateVol
 	}
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "provider.CreateVolume failed: %v", err)
+	}
+	// Report and record what the provider allocated, not just what was asked.
+	if volInfo.SizeBytes > capacity {
+		capacity = volInfo.SizeBytes
+	}
+	if limit > 0 && capacity > limit {
+		return nil, status.Errorf(codes.AlreadyExists,
+			"volume %s exists with capacity %d, more than the limit %d", req.GetName(), capacity, limit)
 	}
 
 	if err := cs.store.Save(&volumeRecord{
@@ -589,10 +633,16 @@ var supportedAccessModes = map[csi.VolumeCapability_AccessMode_Mode]bool{
 	csi.VolumeCapability_AccessMode_SINGLE_NODE_MULTI_WRITER:  true,
 }
 
+// supportedFsTypes are the filesystems the PodVM can format a volume with.
+var supportedFsTypes = map[string]bool{"ext4": true, "xfs": true}
+
 func validateVolumeCapabilities(caps []*csi.VolumeCapability) error {
 	for _, cap := range caps {
 		if cap.GetBlock() != nil {
 			return fmt.Errorf("raw block volumes are not supported")
+		}
+		if fsType := strings.TrimSpace(cap.GetMount().GetFsType()); fsType != "" && !supportedFsTypes[fsType] {
+			return fmt.Errorf("filesystem %q is not supported; use ext4 or xfs", fsType)
 		}
 		if cap.GetAccessMode() == nil {
 			return fmt.Errorf("access mode is required")

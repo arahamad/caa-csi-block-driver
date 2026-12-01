@@ -199,7 +199,10 @@ Snapshot lifecycle is supported via the `VolumeSnapshotter` interface:
   `FindSnapshot`/`ListSnapshots` → VPC snapshot list filtered by name, source
   volume, or resource group. The CSI snapshot ID is the native IBM snapshot ID;
   the source volume name is recovered from the source volume's ownership tag.
-  Creating a volume from a snapshot (or cloning a volume through a temporary
+  After the source volume is deleted, a lookup by snapshot ID uses the source
+  volume name IBM recorded on the snapshot. `DeleteSnapshot` only deletes
+  snapshots whose source volume carries this driver's ownership tag, or, once
+  that volume is deleted, a snapshot named by its snapshot ID. Creating a volume from a snapshot (or cloning a volume through a temporary
   snapshot) requires the snapshot to be `stable` (ready to use).
 
 ---
