@@ -295,6 +295,24 @@ func TestDeleteWithRecordedNativeIDLookupErrors(t *testing.T) {
 	}
 }
 
+// nilVolumeSession returns no volume and no error, as the SDK does for a
+// volume it cannot convert.
+type nilVolumeSession struct{ *fakeSession }
+
+func (nilVolumeSession) GetVolume(string) (*provider.Volume, error) { return nil, nil }
+
+func TestLookupByIDWithNilVolume(t *testing.T) {
+	p, s := testProvider(t)
+	p.session = nilVolumeSession{s}
+	p.config.VolumeID = "r006-recorded-id"
+	if _, err := p.CreateVolume(context.TODO(), "pvc-test", 20*gib); err == nil {
+		t.Fatal("stage accepted a nil volume")
+	}
+	if err := p.DeleteVolume(context.TODO(), "pvc-test"); err == nil {
+		t.Fatal("delete accepted a nil volume")
+	}
+}
+
 func TestPinnedSDKResponseShape(t *testing.T) {
 	p, s := testProvider(t)
 	s.createResult = func(v provider.Volume) *provider.Volume {

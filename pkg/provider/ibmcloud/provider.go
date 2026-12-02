@@ -303,6 +303,10 @@ func resolveResourceGroup(explicit, configured string) (string, error) {
 
 // CreateVolume provisions a new VPC Block Volume using the ibmcloud-volume-vpc SDK.
 func (p *IBMCloudProvider) CreateVolume(ctx context.Context, volumeID string, sizeBytes int64) (*caaProvider.VolumeInfo, error) {
+	// Node staging passes the recorded IBM volume ID: the disk already exists.
+	if p.config.VolumeID != "" {
+		return p.GetVolumeInfo(ctx, volumeID)
+	}
 	return p.createVolume(ctx, volumeID, sizeBytes, "", "")
 }
 
@@ -551,7 +555,10 @@ func (p *IBMCloudProvider) lookupVolume(ctx context.Context, name string) (*prov
 	if p.config.VolumeID != "" {
 		volume, err := p.session.GetVolume(p.config.VolumeID)
 		if err == nil {
-			if volume != nil && volume.Name == nil {
+			if volume == nil {
+				return nil, fmt.Errorf("IBM lookup returned a nil volume")
+			}
+			if volume.Name == nil {
 				volume.Name = &name
 			}
 			return volume, nil
@@ -1000,7 +1007,10 @@ func (p *IBMCloudProvider) CreateVolumeFromVolume(ctx context.Context, volumeID,
 	}
 
 	if err := p.waitSnapshotReady(ctx, snapInfo.SnapshotID); err != nil {
-		cleanup()
+		// On a timeout keep the snapshot: the retry finds it by name.
+		if !errors.Is(err, context.DeadlineExceeded) {
+			cleanup()
+		}
 		return nil, fmt.Errorf("temp snapshot %s not ready: %w", tempName, err)
 	}
 	volInfo, err := p.createVolume(ctx, volumeID, sizeBytes, snapInfo.SnapshotID, sourceVolumeID)

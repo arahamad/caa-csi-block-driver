@@ -328,6 +328,33 @@ func TestCreateVolumeFromSnapshot(t *testing.T) {
 	}
 }
 
+// Node staging calls CreateVolume with the volume context of an existing disk.
+func TestStageRestoredVolume(t *testing.T) {
+	p, s := snapshotTestProvider(t)
+	if _, err := p.CreateSnapshot(context.TODO(), "pvc-src", "snap-1"); err != nil {
+		t.Fatal(err)
+	}
+	markReady(s)
+	if _, err := p.CreateVolumeFromSnapshot(context.TODO(), "pvc-restored", "r006-snap-1", 20*gib); err != nil {
+		t.Fatal(err)
+	}
+	// The fake gives every volume the same native ID; make the restored one distinct.
+	s.volumes[len(s.volumes)-1].VolumeID = "r006-restored"
+
+	params := testParams()
+	params["ibm-volume-id"] = "r006-restored"
+	cfg, err := parseConfig(params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	node := &IBMCloudProvider{session: s, config: cfg}
+	creates := s.creates
+	info, err := node.CreateVolume(context.TODO(), "pvc-restored", gib)
+	if err != nil || info.Path != "r006-restored" || s.creates != creates {
+		t.Fatalf("stage: %+v %v creates=%d->%d", info, err, creates, s.creates)
+	}
+}
+
 func TestCreateVolumeFromVolume(t *testing.T) {
 	p, s := snapshotTestProvider(t)
 	snaps(s).notReadyPolls = 2
@@ -716,6 +743,26 @@ func TestCreateVolumeFromVolumeWaitFailures(t *testing.T) {
 		}
 		if s.creates != creates || len(s.snapshots) != 0 {
 			t.Fatalf("volume created or temp snapshot leaked: creates=%d snapshots=%d", s.creates, len(s.snapshots))
+		}
+	})
+
+	t.Run("timeout keeps the snapshot for the retry", func(t *testing.T) {
+		p, s := snapshotTestProvider(t)
+		s.notReadyPolls = 1000
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		if _, err := p.CreateVolumeFromVolume(ctx, "pvc-clone", "pvc-src", 20*gib); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("got %v", err)
+		}
+		if len(s.snapshots) != 1 || s.snapshotDeletes != 0 {
+			t.Fatalf("temp snapshot not kept: snapshots=%d deletes=%d", len(s.snapshots), s.snapshotDeletes)
+		}
+		s.notReadyPolls = 0
+		if _, err := p.CreateVolumeFromVolume(context.TODO(), "pvc-clone", "pvc-src", 20*gib); err != nil {
+			t.Fatal(err)
+		}
+		if s.snapshotCreates != 1 || len(s.snapshots) != 0 {
+			t.Fatalf("retry did not reuse and clean up: creates=%d left=%d", s.snapshotCreates, len(s.snapshots))
 		}
 	})
 

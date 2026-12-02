@@ -131,6 +131,10 @@ func (cs *controllerServer) CreateVolume(ctx context.Context, req *csi.CreateVol
 		for k, v := range rec.Params {
 			volumeCtx[k] = v
 		}
+		// The first response carries the cloud volume ID; a retry must too.
+		if rec.Path != "" {
+			volumeCtx["cloud-volume-path"] = rec.Path
+		}
 		return &csi.CreateVolumeResponse{
 			Volume: &csi.Volume{
 				VolumeId:           req.GetName(),
@@ -381,7 +385,8 @@ func (cs *controllerServer) CreateSnapshot(ctx context.Context, req *csi.CreateS
 		if fallbackParams == nil || fallbackParams["cloudProvider"] == "" {
 			fallbackParams = cs.resolveProviderParams(req.GetSecrets())
 		}
-		if fallbackParams == nil {
+		// Only IBM Cloud looks the volume up without a record.
+		if fallbackParams == nil || fallbackParams["cloudProvider"] != provider.ProviderIBMCloud {
 			return nil, volumeLookupStatus("source volume", sourceVolumeID, err)
 		}
 		providerName = fallbackParams["cloudProvider"]
@@ -399,13 +404,6 @@ func (cs *controllerServer) CreateSnapshot(ctx context.Context, req *csi.CreateS
 		if volInfo == nil {
 			return nil, status.Errorf(codes.NotFound, "source volume %s not found", sourceVolumeID)
 		}
-		_ = cs.store.Save(&volumeRecord{
-			VolumeID:      sourceVolumeID,
-			Provider:      volInfo.Provider,
-			Path:          volInfo.Path,
-			CapacityBytes: volInfo.SizeBytes,
-			Params:        fallbackParams,
-		})
 	}
 
 	snapshotter, ok := p.(provider.VolumeSnapshotter)

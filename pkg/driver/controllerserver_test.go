@@ -75,4 +75,45 @@ func TestCreateSnapshotValidation(t *testing.T) {
 	if status.Code(err) != codes.NotFound {
 		t.Fatalf("expected NotFound for non-existent volume, got %v", err)
 	}
+
+	// Same with bootstrap params for a provider other than IBM Cloud.
+	t.Setenv("CSI_CLOUD_PROVIDER", "libvirt")
+	t.Setenv("CSI_LIBVIRT_VOLUME_PATH", t.TempDir())
+	_, err = cs.CreateSnapshot(context.Background(), &csi.CreateSnapshotRequest{
+		SourceVolumeId: "pvc-missing",
+		Name:           "snap-1",
+	})
+	if status.Code(err) != codes.NotFound {
+		t.Fatalf("expected NotFound for non-existent libvirt volume, got %v", err)
+	}
+}
+
+// A retried CreateVolume is answered from the saved record and must still
+// return the cloud volume ID, as the first response does.
+func TestCreateVolumeRetryReturnsCloudVolumeID(t *testing.T) {
+	t.Setenv("CSI_VOLUME_STORE_DIR", t.TempDir())
+	cs := &controllerServer{store: newVolumeStore()}
+	if err := cs.store.Save(&volumeRecord{
+		VolumeID:      "pvc-1",
+		Provider:      "ibmcloud",
+		Path:          "r006-native",
+		CapacityBytes: 1073741824,
+		Params:        map[string]string{"cloudProvider": "ibmcloud"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := cs.CreateVolume(context.Background(), &csi.CreateVolumeRequest{
+		Name: "pvc-1",
+		VolumeCapabilities: []*csi.VolumeCapability{{
+			AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{}},
+			AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER},
+		}},
+		Parameters: map[string]string{"cloudProvider": "ibmcloud"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := resp.GetVolume().GetVolumeContext()["cloud-volume-path"]; got != "r006-native" {
+		t.Fatalf("cloud-volume-path = %q, want r006-native", got)
+	}
 }
