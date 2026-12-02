@@ -404,6 +404,13 @@ func (cs *controllerServer) CreateSnapshot(ctx context.Context, req *csi.CreateS
 		if volInfo == nil {
 			return nil, status.Errorf(codes.NotFound, "source volume %s not found", sourceVolumeID)
 		}
+		_ = cs.store.Save(&volumeRecord{
+			VolumeID:      sourceVolumeID,
+			Provider:      volInfo.Provider,
+			Path:          volInfo.Path,
+			CapacityBytes: volInfo.SizeBytes,
+			Params:        sanitizePersistableParams(fallbackParams),
+		})
 	}
 
 	snapshotter, ok := p.(provider.VolumeSnapshotter)
