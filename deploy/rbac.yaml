@@ -109,8 +109,8 @@ roleRef:
   kind: Role
   name: caa-csi-provisioner-scc
 ---
-# The IBM Cloud provider reads the user-created ibm-cloud-credentials Secret
-# from the driver's namespace. Other providers do not use it.
+# Only IBM Cloud provider reads the user-created ibm-cloud-credentials and
+# storage-secret-store Secrets from the driver's namespace.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -119,7 +119,7 @@ metadata:
 rules:
   - apiGroups: [""]
     resources: ["secrets"]
-    resourceNames: ["ibm-cloud-credentials"]
+    resourceNames: ["ibm-cloud-credentials", "storage-secret-store"]
     verbs: ["get"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1

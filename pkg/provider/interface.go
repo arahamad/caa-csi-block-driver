@@ -52,13 +52,6 @@ type VolumeExpander interface {
 	ExpandVolume(ctx context.Context, volumeID string, newSizeBytes int64) error
 }
 
-// CapacityNormalizer is an optional interface for providers that allocate
-// more than the requested size, for example by rounding up to a minimum.
-// NormalizeCapacity returns the size a request for sizeBytes will allocate.
-type CapacityNormalizer interface {
-	NormalizeCapacity(sizeBytes int64) (int64, error)
-}
-
 // VolumeRecoverer is an optional interface that providers can implement
 // to list all volumes they manage (tagged with our CSI tag). This enables
 // the volume store to recover state after pod rescheduling.

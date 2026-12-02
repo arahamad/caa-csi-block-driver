@@ -22,7 +22,6 @@ import (
 	sdkConfig "github.com/IBM/ibmcloud-volume-interface/config"
 	"github.com/IBM/ibmcloud-volume-interface/lib/provider"
 	providerError "github.com/IBM/ibmcloud-volume-interface/lib/utils"
-	vpcProvider "github.com/IBM/ibmcloud-volume-vpc/block/provider"
 	providerUtil "github.com/IBM/ibmcloud-volume-vpc/block/utils"
 	vpcconfig "github.com/IBM/ibmcloud-volume-vpc/block/vpcconfig"
 	cloudProvider "github.com/IBM/ibmcloud-volume-vpc/pkg/ibmcloudprovider"
@@ -39,7 +38,6 @@ var _ caaProvider.VolumeExpander = (*IBMCloudProvider)(nil)
 var _ caaProvider.VolumeRecoverer = (*IBMCloudProvider)(nil)
 var _ caaProvider.VolumeSnapshotter = (*IBMCloudProvider)(nil)
 var _ caaProvider.VolumeCloner = (*IBMCloudProvider)(nil)
-var _ caaProvider.CapacityNormalizer = (*IBMCloudProvider)(nil)
 
 func init() {
 	// Register the ibmcloud provider with the CSI Driver factory
@@ -68,29 +66,6 @@ type Config struct {
 type IBMCloudProvider struct {
 	session provider.Session
 	config  Config
-	// sourceReader is nil when the session is not a VPC session (tests).
-	sourceReader snapshotSourceReader
-}
-
-// snapshotSourceReader returns the name of the volume a snapshot was taken
-// from, as IBM records it on the snapshot. IBM keeps that name after the
-// volume is deleted. The pinned SDK's snapshot model leaves the name out, so
-// it is read from the VPC API directly.
-type snapshotSourceReader interface {
-	SnapshotSourceVolumeName(snapshotID string) (string, error)
-}
-
-type vpcSnapshotSourceReader struct{ session *vpcProvider.VPCSession }
-
-func (r vpcSnapshotSourceReader) SnapshotSourceVolumeName(snapshotID string) (string, error) {
-	snap, err := r.session.Apiclient.SnapshotService().GetSnapshot(snapshotID, r.session.Logger)
-	if err != nil {
-		return "", err
-	}
-	if snap == nil || snap.SourceVolume == nil {
-		return "", nil
-	}
-	return snap.SourceVolume.Name, nil
 }
 
 // NewIBMCloudProvider parses StorageClass parameters and initializes the VPC SDK Storage Provider.
@@ -308,14 +283,10 @@ func newProviderWithConfig(cfg Config) (*IBMCloudProvider, error) {
 		return nil, fmt.Errorf("failed to get Provider Session: %w", err)
 	}
 
-	p := &IBMCloudProvider{
+	return &IBMCloudProvider{
 		session: session,
 		config:  cfg,
-	}
-	if vpcSession, ok := session.(*vpcProvider.VPCSession); ok {
-		p.sourceReader = vpcSnapshotSourceReader{session: vpcSession}
-	}
-	return p, nil
+	}, nil
 }
 
 // resolveResourceGroup returns the explicit StorageClass resource group if set,
@@ -830,9 +801,7 @@ const snapshotReadyTimeout = 5 * time.Minute
 //   - CSI snapshot IDs returned to Kubernetes are the native IBM snapshot IDs.
 //   - A CSI snapshot name is resolved with the server-side exact-name filter.
 //   - The source CSI volume name is recovered from the source volume's
-//     ownership tag. Once the source volume is deleted, a lookup by native ID
-//     uses the source volume name IBM recorded on the snapshot instead; lookups
-//     by name and the unfiltered list cannot attribute such snapshots.
+//     ownership tag; snapshots whose source volume is gone cannot be attributed.
 
 // CreateSnapshot creates a VPC snapshot named snapshotID from the CSI volume volumeID.
 // It does not wait for the snapshot to become stable; ReadyToUse reports its state.
@@ -876,11 +845,13 @@ func (p *IBMCloudProvider) CreateSnapshot(ctx context.Context, volumeID, snapsho
 	return snapshotInfo(snap, volumeID), nil
 }
 
-// DeleteSnapshot deletes a snapshot by CSI snapshot name or native ID.
-// A snapshot that does not exist is not an error. A snapshot this driver
-// cannot show it created is not deleted; see checkOwnedSnapshot.
+// DeleteSnapshot deletes the snapshot with the native ID snapshotID, which is
+// the snapshot handle CreateSnapshot returns to Kubernetes. It never looks a
+// snapshot up by name. A snapshot that does not exist is not an error. A
+// snapshot this driver cannot show it created is not deleted; see
+// checkOwnedSnapshot.
 func (p *IBMCloudProvider) DeleteSnapshot(ctx context.Context, snapshotID string) error {
-	snap, err := p.resolveSnapshot(ctx, snapshotID)
+	snap, err := p.snapshotByID(snapshotID)
 	if err != nil {
 		return fmt.Errorf("failed to look up snapshot %s for deletion: %w", snapshotID, err)
 	}
@@ -949,21 +920,9 @@ func (p *IBMCloudProvider) FindSnapshot(ctx context.Context, snapshotID string) 
 	if err != nil || snap == nil {
 		return nil, err
 	}
-	vol, err := p.sourceVolume(snap, snapshotID)
+	sourceName, err := p.sourceVolumeName(snap.VolumeID, map[string]string{})
 	if err != nil {
 		return nil, err
-	}
-	sourceName := ""
-	switch {
-	case vol != nil:
-		sourceName = ownerName(vol)
-	case snapshotID == snap.SnapshotID && p.sourceReader != nil:
-		// The source volume is deleted. Kubernetes looks snapshots up by the
-		// native ID CreateSnapshot returned, so this snapshot is ours (see
-		// checkOwnedSnapshot): take the source volume name IBM recorded on it.
-		if sourceName, err = p.sourceReader.SnapshotSourceVolumeName(snap.SnapshotID); err != nil {
-			return nil, fmt.Errorf("reading the source volume of snapshot %s: %w", snapshotID, err)
-		}
 	}
 	return snapshotInfo(snap, sourceName), nil
 }
@@ -977,7 +936,7 @@ func (p *IBMCloudProvider) CreateVolumeFromSnapshot(ctx context.Context, volumeI
 	if err != nil {
 		return nil, err
 	}
-	sourceSnapshotID, err := p.restorableSnapshotID(ctx, snapshotID, allocated)
+	sourceSnapshotID, err := p.restorableSnapshotID(snapshotID, allocated)
 	if err != nil {
 		return nil, err
 	}
@@ -1060,9 +1019,10 @@ func (p *IBMCloudProvider) waitSnapshotReady(ctx context.Context, nativeID strin
 	}
 }
 
-// restorableSnapshotID resolves ref and verifies it can seed a volume of the given size.
-func (p *IBMCloudProvider) restorableSnapshotID(ctx context.Context, ref string, allocated int64) (string, error) {
-	snap, err := p.resolveSnapshot(ctx, ref)
+// restorableSnapshotID looks up the snapshot with native ID ref and verifies it
+// can seed a volume of the given size.
+func (p *IBMCloudProvider) restorableSnapshotID(ref string, allocated int64) (string, error) {
+	snap, err := p.snapshotByID(ref)
 	if err != nil {
 		return "", err
 	}
@@ -1082,7 +1042,9 @@ func (p *IBMCloudProvider) restorableSnapshotID(ctx context.Context, ref string,
 var ibmNativeIDRegexp = regexp.MustCompile(`^r\d+-`)
 
 // resolveSnapshot finds a snapshot by CSI name first, then by native ID.
-// Returns nil, nil if neither exists.
+// Returns nil, nil if neither exists. Only lookups use it: the controller
+// checks for an existing snapshot by name before creating one. Deleting and
+// restoring go through snapshotByID.
 func (p *IBMCloudProvider) resolveSnapshot(ctx context.Context, ref string) (*provider.Snapshot, error) {
 	if ref == "" {
 		return nil, fmt.Errorf("%w: empty snapshot ID", caaProvider.ErrInvalidParameters)
@@ -1091,18 +1053,26 @@ func (p *IBMCloudProvider) resolveSnapshot(ctx context.Context, ref string) (*pr
 	if err != nil || snap != nil {
 		return snap, err
 	}
-	// Only call GetSnapshot when ref is a IBM resourceID.
-	if !ibmNativeIDRegexp.MatchString(ref) {
+	return p.snapshotByID(ref)
+}
+
+// snapshotByID returns the snapshot with native ID id, or nil, nil if there is none.
+func (p *IBMCloudProvider) snapshotByID(id string) (*provider.Snapshot, error) {
+	if id == "" {
+		return nil, fmt.Errorf("%w: empty snapshot ID", caaProvider.ErrInvalidParameters)
+	}
+	// Only call GetSnapshot when id is a IBM resourceID.
+	if !ibmNativeIDRegexp.MatchString(id) {
 		return nil, nil
 	}
 	// The SDK reports every GetSnapshot failure as "snapshot ID not found";
 	// only the embedded backend error distinguishes a real absence.
-	snap, err = p.session.GetSnapshot(ref)
+	snap, err := p.session.GetSnapshot(id)
 	if err != nil {
 		if isNotFound(err) {
 			return nil, nil
 		}
-		return nil, fmt.Errorf("looking up IBM snapshot %s: %w", ref, err)
+		return nil, fmt.Errorf("looking up IBM snapshot %s: %w", id, err)
 	}
 	return snap, nil
 }
@@ -1204,20 +1174,16 @@ func (p *IBMCloudProvider) sourceVolume(snap *provider.Snapshot, ref string) (*p
 // checkOwnedSnapshot returns an error unless snap was created by this driver.
 // The pinned SDK neither sets nor returns snapshot tags, so ownership is taken
 // from the source volume: it must carry this driver's ownership tag. Once the
-// source volume is deleted that proof is gone, so the snapshot is then only
-// accepted when ref is its native ID, which is the snapshot handle
-// CreateSnapshot returns to Kubernetes. A delete by name alone is refused.
+// source volume is deleted that proof is gone; the snapshot is then accepted,
+// because callers only reach it by its native ID, which is the snapshot handle
+// CreateSnapshot returns to Kubernetes.
 func (p *IBMCloudProvider) checkOwnedSnapshot(snap *provider.Snapshot, ref string) error {
 	vol, err := p.sourceVolume(snap, ref)
 	if err != nil {
 		return err
 	}
 	if vol == nil {
-		if ref == snap.SnapshotID {
-			return nil
-		}
-		return fmt.Errorf("%w: snapshot %s has no source volume left to show this driver created it; delete it by its IBM snapshot ID",
-			caaProvider.ErrInvalidParameters, ref)
+		return nil
 	}
 	if ownerName(vol) == "" {
 		return fmt.Errorf("%w: snapshot %s was not created by this driver: its source volume lacks this driver's ownership tag",

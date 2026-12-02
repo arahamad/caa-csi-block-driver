@@ -74,15 +74,15 @@ func requestedFsType(capability *csi.VolumeCapability, volumeContext map[string]
 	return "ext4"
 }
 
-// mountInfoFsType returns the filesystem to record in mountInfo.json. The
-// libvirt provider formats every disk as ext4 on the host when it creates it,
-// so its volumes are always ext4. For the other providers the PodVM formats
-// the disk with the requested filesystem.
+// mountInfoFsType returns the filesystem to record in mountInfo.json. It is
+// ext4, as it was before xfs support, unless xfs is requested. The libvirt
+// provider formats every disk as ext4 on the host when it creates it, so its
+// volumes are always ext4.
 func mountInfoFsType(capability *csi.VolumeCapability, volumeContext map[string]string) string {
-	if volumeContext["cloudProvider"] == "libvirt" {
-		return "ext4"
+	if volumeContext["cloudProvider"] != "libvirt" && requestedFsType(capability, volumeContext) == "xfs" {
+		return "xfs"
 	}
-	return requestedFsType(capability, volumeContext)
+	return "ext4"
 }
 
 func newNodeServer(nodeID string) *nodeServer {

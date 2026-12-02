@@ -91,17 +91,27 @@ func TestRequestedFsType(t *testing.T) {
 }
 
 func TestMountInfoFsType(t *testing.T) {
-	xfs := &csi.VolumeCapability{
-		AccessType: &csi.VolumeCapability_Mount{
-			Mount: &csi.VolumeCapability_MountVolume{FsType: "xfs"},
-		},
+	mount := func(fsType string) *csi.VolumeCapability {
+		return &csi.VolumeCapability{
+			AccessType: &csi.VolumeCapability_Mount{
+				Mount: &csi.VolumeCapability_MountVolume{FsType: fsType},
+			},
+		}
 	}
-	if got := mountInfoFsType(xfs, map[string]string{"cloudProvider": "ibmcloud"}); got != "xfs" {
-		t.Fatalf("ibmcloud: got %q, want xfs", got)
-	}
-	// libvirt disks are formatted as ext4 on the host, whatever was requested.
-	if got := mountInfoFsType(xfs, map[string]string{"cloudProvider": "libvirt"}); got != "ext4" {
-		t.Fatalf("libvirt: got %q, want ext4", got)
+	for _, tc := range []struct{ provider, requested, want string }{
+		{"ibmcloud", "xfs", "xfs"},
+		{"aws", "xfs", "xfs"},
+		// Anything other than xfs is recorded as ext4, as before xfs support.
+		{"ibmcloud", "", "ext4"},
+		{"ibmcloud", "ext4", "ext4"},
+		{"aws", "ext3", "ext4"},
+		// libvirt disks are formatted as ext4 on the host, whatever was requested.
+		{"libvirt", "xfs", "ext4"},
+	} {
+		got := mountInfoFsType(mount(tc.requested), map[string]string{"cloudProvider": tc.provider})
+		if got != tc.want {
+			t.Errorf("%s requesting %q: got %q, want %q", tc.provider, tc.requested, got, tc.want)
+		}
 	}
 }
 
