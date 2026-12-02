@@ -90,7 +90,7 @@ func TestRequestedFsType(t *testing.T) {
 	}
 }
 
-func TestMountInfoFsType(t *testing.T) {
+func TestRequestedFsTypeByProvider(t *testing.T) {
 	mount := func(fsType string) *csi.VolumeCapability {
 		return &csi.VolumeCapability{
 			AccessType: &csi.VolumeCapability_Mount{
@@ -108,7 +108,7 @@ func TestMountInfoFsType(t *testing.T) {
 		// libvirt disks are formatted as ext4 on the host, whatever was requested.
 		{"libvirt", "xfs", "ext4"},
 	} {
-		got := mountInfoFsType(mount(tc.requested), map[string]string{"cloudProvider": tc.provider})
+		got := requestedFsType(mount(tc.requested), map[string]string{"cloudProvider": tc.provider})
 		if got != tc.want {
 			t.Errorf("%s requesting %q: got %q, want %q", tc.provider, tc.requested, got, tc.want)
 		}

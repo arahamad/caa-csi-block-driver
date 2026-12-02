@@ -62,24 +62,14 @@ type nodeServer struct {
 	topo    *csi.Topology
 }
 
+// requestedFsType returns xfs when it is requested, otherwise ext4. libvirt is
+// always ext4; it formats disks itself.
 func requestedFsType(capability *csi.VolumeCapability, volumeContext map[string]string) string {
-	if capability != nil && capability.GetMount() != nil {
-		if fsType := strings.TrimSpace(capability.GetMount().GetFsType()); fsType != "" {
-			return fsType
-		}
+	fsType := strings.TrimSpace(volumeContext["csi.storage.k8s.io/fstype"])
+	if v := strings.TrimSpace(capability.GetMount().GetFsType()); v != "" {
+		fsType = v
 	}
-	if fsType := strings.TrimSpace(volumeContext["csi.storage.k8s.io/fstype"]); fsType != "" {
-		return fsType
-	}
-	return "ext4"
-}
-
-// mountInfoFsType returns the filesystem to record in mountInfo.json. It is
-// ext4, as it was before xfs support, unless xfs is requested. The libvirt
-// provider formats every disk as ext4 on the host when it creates it, so its
-// volumes are always ext4.
-func mountInfoFsType(capability *csi.VolumeCapability, volumeContext map[string]string) string {
-	if volumeContext["cloudProvider"] != "libvirt" && requestedFsType(capability, volumeContext) == "xfs" {
+	if fsType == "xfs" && volumeContext["cloudProvider"] != "libvirt" {
 		return "xfs"
 	}
 	return "ext4"
@@ -227,7 +217,7 @@ func (ns *nodeServer) NodePublishVolume(_ context.Context, req *csi.NodePublishV
 	info := mountInfoJSON{
 		VolumeType: "directvol",
 		Device:     devicePath,
-		FsType:     mountInfoFsType(req.GetVolumeCapability(), attrib),
+		FsType:     requestedFsType(req.GetVolumeCapability(), attrib),
 		Metadata:   attrib,
 	}
 
