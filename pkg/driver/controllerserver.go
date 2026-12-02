@@ -131,7 +131,7 @@ func (cs *controllerServer) CreateVolume(ctx context.Context, req *csi.CreateVol
 		for k, v := range rec.Params {
 			volumeCtx[k] = v
 		}
-		// The first response carries the cloud volume ID; a retry must too.
+		// Return the cloud disk ID, so the node can find the existing disk.
 		if rec.Path != "" {
 			volumeCtx["cloud-volume-path"] = rec.Path
 		}
