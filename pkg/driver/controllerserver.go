@@ -141,6 +141,8 @@ func (cs *controllerServer) CreateVolume(ctx context.Context, req *csi.CreateVol
 				CapacityBytes:      rec.CapacityBytes,
 				VolumeContext:      volumeCtx,
 				AccessibleTopology: accessibleTopology(rec.Params),
+				// A restore or clone must echo its source, or the provisioner treats it as failed.
+				ContentSource: req.GetVolumeContentSource(),
 			},
 		}, nil
 	}
@@ -385,8 +387,7 @@ func (cs *controllerServer) CreateSnapshot(ctx context.Context, req *csi.CreateS
 		if fallbackParams == nil || fallbackParams["cloudProvider"] == "" {
 			fallbackParams = cs.resolveProviderParams(req.GetSecrets())
 		}
-		// Only IBM Cloud looks the volume up without a record.
-		if fallbackParams == nil || fallbackParams["cloudProvider"] != provider.ProviderIBMCloud {
+		if fallbackParams == nil {
 			return nil, volumeLookupStatus("source volume", sourceVolumeID, err)
 		}
 		providerName = fallbackParams["cloudProvider"]
@@ -394,15 +395,16 @@ func (cs *controllerServer) CreateSnapshot(ctx context.Context, req *csi.CreateS
 		if err != nil {
 			return nil, status.Errorf(codes.Internal, "failed to create provider: %v", err)
 		}
+		exists, existsErr := p.VolumeExists(ctx, sourceVolumeID)
+		if existsErr != nil {
+			return nil, status.Errorf(codes.Internal, "failed to verify source volume %s: %v", sourceVolumeID, existsErr)
+		}
+		if !exists {
+			return nil, status.Errorf(codes.NotFound, "source volume %s not found", sourceVolumeID)
+		}
 		volInfo, getErr := p.GetVolumeInfo(ctx, sourceVolumeID)
 		if getErr != nil {
-			if errors.Is(getErr, provider.ErrVolumeNotFound) {
-				return nil, status.Errorf(codes.NotFound, "source volume %s not found", sourceVolumeID)
-			}
-			return nil, status.Errorf(codes.Internal, "failed to verify source volume %s: %v", sourceVolumeID, getErr)
-		}
-		if volInfo == nil {
-			return nil, status.Errorf(codes.NotFound, "source volume %s not found", sourceVolumeID)
+			return nil, status.Errorf(codes.Internal, "failed to get source volume %s: %v", sourceVolumeID, getErr)
 		}
 		_ = cs.store.Save(&volumeRecord{
 			VolumeID:      sourceVolumeID,

@@ -807,3 +807,51 @@ func TestCreateVolumeFromVolumeWaitFailures(t *testing.T) {
 		}
 	})
 }
+
+// NodeStageVolume calls CreateVolume with the IBM volume ID recorded at
+// provisioning. A restored or cloned disk must be found, not re-created.
+func TestStageRestoredAndClonedVolumes(t *testing.T) {
+	p, s := snapshotTestProvider(t)
+	next := 0
+	s.createResult = func(v provider.Volume) *provider.Volume {
+		next++
+		v.VolumeID = fmt.Sprintf("r006-vol-%d", next)
+		v.Status = "available"
+		s.volumes = append(s.volumes, &v)
+		return &v
+	}
+	if _, err := p.CreateSnapshot(context.TODO(), "pvc-src", "snap-1"); err != nil {
+		t.Fatal(err)
+	}
+	markReady(s)
+	// A second source, created after the hook so it has its own ID.
+	if _, err := p.CreateVolume(context.TODO(), "pvc-base", 20*gib); err != nil {
+		t.Fatal(err)
+	}
+
+	restored, err := p.CreateVolumeFromSnapshot(context.TODO(), "pvc-restored", "r006-snap-1", 20*gib)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cloned, err := p.CreateVolumeFromVolume(context.TODO(), "pvc-cloned", "pvc-base", 20*gib)
+	if err != nil {
+		t.Fatal(err)
+	}
+	creates := s.creates
+
+	for name, info := range map[string]*caa.VolumeInfo{"pvc-restored": restored, "pvc-cloned": cloned} {
+		cfg := p.config
+		cfg.VolumeID = info.Path // what the node receives in VolumeContext
+		stager := &IBMCloudProvider{session: s, config: cfg}
+		got, err := stager.CreateVolume(context.TODO(), name, 20*gib)
+		if err != nil {
+			t.Fatalf("stage %s: %v", name, err)
+		}
+		if got.Path != info.Path {
+			t.Fatalf("stage %s: got disk %s, want %s", name, got.Path, info.Path)
+		}
+	}
+	if s.creates != creates {
+		t.Fatalf("staging created %d new disk(s)", s.creates-creates)
+	}
+}

@@ -10,6 +10,8 @@ import (
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	_ "github.com/confidential-devhub/caa-csi-block-driver/pkg/provider/libvirt"
 )
 
 func TestDeleteProviderParams(t *testing.T) {
@@ -115,5 +117,49 @@ func TestCreateVolumeRetryReturnsCloudVolumeID(t *testing.T) {
 	}
 	if got := resp.GetVolume().GetVolumeContext()["cloud-volume-path"]; got != "r006-native" {
 		t.Fatalf("cloud-volume-path = %q, want r006-native", got)
+	}
+}
+
+// A retried restore or clone must return its content source, or the
+// provisioner treats the new volume as failed and deletes it.
+func TestCreateVolumeRetryReturnsContentSource(t *testing.T) {
+	sources := map[string]*csi.VolumeContentSource{
+		"restore": {Type: &csi.VolumeContentSource_Snapshot{
+			Snapshot: &csi.VolumeContentSource_SnapshotSource{SnapshotId: "snap-1"}}},
+		"clone": {Type: &csi.VolumeContentSource_Volume{
+			Volume: &csi.VolumeContentSource_VolumeSource{VolumeId: "pvc-src"}}},
+	}
+	for name, src := range sources {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("CSI_VOLUME_STORE_DIR", t.TempDir())
+			cs := &controllerServer{store: newVolumeStore()}
+			if err := cs.store.Save(&volumeRecord{
+				VolumeID:      "pvc-1",
+				Provider:      "ibmcloud",
+				Path:          "r006-native",
+				CapacityBytes: 1073741824,
+				Params:        map[string]string{"cloudProvider": "ibmcloud"},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			resp, err := cs.CreateVolume(context.Background(), &csi.CreateVolumeRequest{
+				Name: "pvc-1",
+				VolumeCapabilities: []*csi.VolumeCapability{{
+					AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{}},
+					AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER},
+				}},
+				Parameters:          map[string]string{"cloudProvider": "ibmcloud"},
+				VolumeContentSource: src,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := resp.GetVolume().GetContentSource()
+			if got.GetSnapshot().GetSnapshotId() != src.GetSnapshot().GetSnapshotId() ||
+				got.GetVolume().GetVolumeId() != src.GetVolume().GetVolumeId() ||
+				(got.GetSnapshot() == nil) != (src.GetSnapshot() == nil) {
+				t.Fatalf("content source = %v, want %v", got, src)
+			}
+		})
 	}
 }
