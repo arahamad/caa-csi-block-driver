@@ -87,10 +87,11 @@ func TestSameNameOutsideRequestedPlacementIsConflict(t *testing.T) {
 			if _, err := p.CreateVolume(context.TODO(), "pvc-test", 20*gib); !errors.Is(err, caa.ErrVolumeAlreadyExists) {
 				t.Fatalf("hidden existing disk: %v", err)
 			}
-			if err := p.DeleteVolume(context.TODO(), "pvc-test"); !errors.Is(err, caa.ErrVolumeAlreadyExists) {
-				t.Fatalf("must not report successful deletion: %v", err)
+			// Delete needs ownership only, so our own disk is deleted.
+			if err := p.DeleteVolume(context.TODO(), "pvc-test"); err != nil {
+				t.Fatalf("delete of our own disk with other settings: %v", err)
 			}
-			if s.creates != 1 || s.deletes != 0 {
+			if s.creates != 1 || s.deletes != 1 {
 				t.Fatalf("unexpected mutation: creates=%d deletes=%d", s.creates, s.deletes)
 			}
 		})
@@ -295,6 +296,24 @@ func TestDeleteWithRecordedNativeIDLookupErrors(t *testing.T) {
 	}
 }
 
+// nilVolumeSession returns no volume and no error, as the SDK does for a
+// volume it cannot convert.
+type nilVolumeSession struct{ *fakeSession }
+
+func (nilVolumeSession) GetVolume(string) (*provider.Volume, error) { return nil, nil }
+
+func TestLookupByIDWithNilVolume(t *testing.T) {
+	p, s := testProvider(t)
+	p.session = nilVolumeSession{s}
+	p.config.VolumeID = "r006-recorded-id"
+	if _, err := p.CreateVolume(context.TODO(), "pvc-test", 20*gib); err == nil {
+		t.Fatal("stage accepted a nil volume")
+	}
+	if err := p.DeleteVolume(context.TODO(), "pvc-test"); err == nil {
+		t.Fatal("delete accepted a nil volume")
+	}
+}
+
 func TestPinnedSDKResponseShape(t *testing.T) {
 	p, s := testProvider(t)
 	s.createResult = func(v provider.Volume) *provider.Volume {
@@ -461,6 +480,40 @@ func TestLookupFailuresDoNotCreateOrDelete(t *testing.T) {
 	}
 }
 
+// A node without the volume's record uses other settings (here zone 1 for a
+// zone 2 volume). Lookup, snapshot and delete must still work; create must not.
+func TestLostRecordUsesOtherSettings(t *testing.T) {
+	params := testParams()
+	params["zone"] = "us-south-2"
+	cfg, err := parseConfig(params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &fakeSession{}
+	creator := &IBMCloudProvider{session: s, config: cfg}
+	if _, err := creator.CreateVolume(context.TODO(), "pvc-test", 20*gib); err != nil {
+		t.Fatal(err)
+	}
+
+	p, _ := testProvider(t)
+	p.session = s
+	if _, err := p.GetVolumeInfo(context.TODO(), "pvc-test"); err != nil {
+		t.Fatalf("lookup: %v", err)
+	}
+	if _, err := p.CreateSnapshot(context.TODO(), "pvc-test", "snap-1"); err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+	if _, err := p.ListSnapshots(context.TODO(), "pvc-test"); err != nil {
+		t.Fatalf("list snapshots: %v", err)
+	}
+	if _, err := p.CreateVolume(context.TODO(), "pvc-test", 20*gib); !errors.Is(err, caa.ErrVolumeAlreadyExists) {
+		t.Fatalf("create reused a disk with other settings: %v", err)
+	}
+	if err := p.DeleteVolume(context.TODO(), "pvc-test"); err != nil || s.deletes != 1 {
+		t.Fatalf("delete: %v deletes=%d", err, s.deletes)
+	}
+}
+
 func TestRejectForeignOrIncompatibleVolume(t *testing.T) {
 	for name, change := range map[string]func(*provider.Volume){
 		"untagged":  func(v *provider.Volume) { v.Tags = nil },
@@ -479,11 +532,18 @@ func TestRejectForeignOrIncompatibleVolume(t *testing.T) {
 			if _, err := p.CreateVolume(context.TODO(), "pvc-test", 20*gib); !errors.Is(err, caa.ErrVolumeAlreadyExists) {
 				t.Fatalf("got %v", err)
 			}
-			if err := p.DeleteVolume(context.TODO(), "pvc-test"); !errors.Is(err, caa.ErrVolumeAlreadyExists) {
-				t.Fatalf("delete: %v", err)
+			// A disk without our tag is never deleted. Our own disk is, even
+			// when its settings differ from the ones in use.
+			foreign := name == "untagged" || name == "wrong-tag"
+			err := p.DeleteVolume(context.TODO(), "pvc-test")
+			if foreign && (!errors.Is(err, caa.ErrVolumeAlreadyExists) || s.deletes != 0) {
+				t.Fatalf("deleted a disk that is not ours: %v deletes=%d", err, s.deletes)
 			}
-			if s.creates != 1 || s.deletes != 0 {
-				t.Fatal("mutated incompatible disk")
+			if !foreign && (err != nil || s.deletes != 1) {
+				t.Fatalf("delete of our own disk: %v deletes=%d", err, s.deletes)
+			}
+			if s.creates != 1 {
+				t.Fatal("created over an incompatible disk")
 			}
 		})
 	}

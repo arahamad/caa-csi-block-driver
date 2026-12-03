@@ -328,6 +328,33 @@ func TestCreateVolumeFromSnapshot(t *testing.T) {
 	}
 }
 
+// Node staging calls CreateVolume with the volume context of an existing disk.
+func TestStageRestoredVolume(t *testing.T) {
+	p, s := snapshotTestProvider(t)
+	if _, err := p.CreateSnapshot(context.TODO(), "pvc-src", "snap-1"); err != nil {
+		t.Fatal(err)
+	}
+	markReady(s)
+	if _, err := p.CreateVolumeFromSnapshot(context.TODO(), "pvc-restored", "r006-snap-1", 20*gib); err != nil {
+		t.Fatal(err)
+	}
+	// The fake gives every volume the same native ID; make the restored one distinct.
+	s.volumes[len(s.volumes)-1].VolumeID = "r006-restored"
+
+	params := testParams()
+	params["ibm-volume-id"] = "r006-restored"
+	cfg, err := parseConfig(params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	node := &IBMCloudProvider{session: s, config: cfg}
+	creates := s.creates
+	info, err := node.CreateVolume(context.TODO(), "pvc-restored", gib)
+	if err != nil || info.Path != "r006-restored" || s.creates != creates {
+		t.Fatalf("stage: %+v %v creates=%d->%d", info, err, creates, s.creates)
+	}
+}
+
 func TestCreateVolumeFromVolume(t *testing.T) {
 	p, s := snapshotTestProvider(t)
 	snaps(s).notReadyPolls = 2
@@ -361,6 +388,26 @@ func TestCreateVolumeFromVolume(t *testing.T) {
 	}
 	if _, err := p.CreateVolume(context.TODO(), "pvc-clone", 20*gib); !errors.Is(err, caa.ErrVolumeAlreadyExists) {
 		t.Fatalf("expected ErrVolumeAlreadyExists when creating empty volume over cloned volume, got %v", err)
+	}
+}
+
+// The clone's StorageClass can differ from the source's (here another zone).
+func TestCreateVolumeFromVolumeWithOtherSettings(t *testing.T) {
+	p, s := snapshotTestProvider(t)
+	params := testParams()
+	params["zone"] = "us-south-2"
+	cfg, err := parseConfig(params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := &IBMCloudProvider{session: s, config: cfg}
+	if _, err := other.CreateVolumeFromVolume(context.TODO(), "pvc-clone", "pvc-src", 20*gib); err != nil {
+		t.Fatalf("clone of our own volume: %v", err)
+	}
+	// A source without our tag is still refused.
+	s.volumes[0].Tags = nil
+	if _, err := p.CreateVolumeFromVolume(context.TODO(), "pvc-clone-2", "pvc-src", 20*gib); !errors.Is(err, caa.ErrVolumeAlreadyExists) {
+		t.Fatalf("cloned a volume that is not ours: %v", err)
 	}
 }
 
@@ -719,6 +766,26 @@ func TestCreateVolumeFromVolumeWaitFailures(t *testing.T) {
 		}
 	})
 
+	t.Run("timeout keeps the snapshot for the retry", func(t *testing.T) {
+		p, s := snapshotTestProvider(t)
+		s.notReadyPolls = 1000
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		if _, err := p.CreateVolumeFromVolume(ctx, "pvc-clone", "pvc-src", 20*gib); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("got %v", err)
+		}
+		if len(s.snapshots) != 1 || s.snapshotDeletes != 0 {
+			t.Fatalf("temp snapshot not kept: snapshots=%d deletes=%d", len(s.snapshots), s.snapshotDeletes)
+		}
+		s.notReadyPolls = 0
+		if _, err := p.CreateVolumeFromVolume(context.TODO(), "pvc-clone", "pvc-src", 20*gib); err != nil {
+			t.Fatal(err)
+		}
+		if s.snapshotCreates != 1 || len(s.snapshots) != 0 {
+			t.Fatalf("retry did not reuse and clean up: creates=%d left=%d", s.snapshotCreates, len(s.snapshots))
+		}
+	})
+
 	t.Run("snapshot status lookup fails", func(t *testing.T) {
 		p, s := snapshotTestProvider(t)
 		failure := errors.New("api down")
@@ -739,4 +806,52 @@ func TestCreateVolumeFromVolumeWaitFailures(t *testing.T) {
 			t.Fatalf("returned before the snapshot was ready: %d polls left", s.notReadyPolls)
 		}
 	})
+}
+
+// NodeStageVolume calls CreateVolume with the IBM volume ID recorded at
+// provisioning. A restored or cloned disk must be found, not re-created.
+func TestStageRestoredAndClonedVolumes(t *testing.T) {
+	p, s := snapshotTestProvider(t)
+	next := 0
+	s.createResult = func(v provider.Volume) *provider.Volume {
+		next++
+		v.VolumeID = fmt.Sprintf("r006-vol-%d", next)
+		v.Status = "available"
+		s.volumes = append(s.volumes, &v)
+		return &v
+	}
+	if _, err := p.CreateSnapshot(context.TODO(), "pvc-src", "snap-1"); err != nil {
+		t.Fatal(err)
+	}
+	markReady(s)
+	// A second source, created after the hook so it has its own ID.
+	if _, err := p.CreateVolume(context.TODO(), "pvc-base", 20*gib); err != nil {
+		t.Fatal(err)
+	}
+
+	restored, err := p.CreateVolumeFromSnapshot(context.TODO(), "pvc-restored", "r006-snap-1", 20*gib)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cloned, err := p.CreateVolumeFromVolume(context.TODO(), "pvc-cloned", "pvc-base", 20*gib)
+	if err != nil {
+		t.Fatal(err)
+	}
+	creates := s.creates
+
+	for name, info := range map[string]*caa.VolumeInfo{"pvc-restored": restored, "pvc-cloned": cloned} {
+		cfg := p.config
+		cfg.VolumeID = info.Path // what the node receives in VolumeContext
+		stager := &IBMCloudProvider{session: s, config: cfg}
+		got, err := stager.CreateVolume(context.TODO(), name, 20*gib)
+		if err != nil {
+			t.Fatalf("stage %s: %v", name, err)
+		}
+		if got.Path != info.Path {
+			t.Fatalf("stage %s: got disk %s, want %s", name, got.Path, info.Path)
+		}
+	}
+	if s.creates != creates {
+		t.Fatalf("staging created %d new disk(s)", s.creates-creates)
+	}
 }

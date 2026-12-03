@@ -303,6 +303,10 @@ func resolveResourceGroup(explicit, configured string) (string, error) {
 
 // CreateVolume provisions a new VPC Block Volume using the ibmcloud-volume-vpc SDK.
 func (p *IBMCloudProvider) CreateVolume(ctx context.Context, volumeID string, sizeBytes int64) (*caaProvider.VolumeInfo, error) {
+	// Node staging passes the recorded IBM volume ID: the disk already exists.
+	if p.config.VolumeID != "" {
+		return p.GetVolumeInfo(ctx, volumeID)
+	}
 	return p.createVolume(ctx, volumeID, sizeBytes, "", "")
 }
 
@@ -470,9 +474,9 @@ func (p *IBMCloudProvider) DeleteVolume(ctx context.Context, volumeID string) er
 		return err
 	}
 
-	// Cleanup needs verified ownership and identity, not a runnable volume.
-	// In particular, a failed create must not prevent an API deletion attempt.
-	if err := p.checkOwnedVolume(vol, volumeID); err != nil {
+	// Deleting needs ownership only: the settings in use can differ from the
+	// volume's when its record is lost.
+	if err := checkOwner(vol, volumeID); err != nil {
 		return err
 	}
 	if vol.VolumeID == "" {
@@ -499,7 +503,7 @@ func (p *IBMCloudProvider) GetVolumeInfo(ctx context.Context, volumeID string) (
 	if err != nil {
 		return nil, err
 	}
-	if err := p.checkOwnedVolume(vol, volumeID); err != nil {
+	if err := checkOwner(vol, volumeID); err != nil {
 		return nil, err
 	}
 	return volumeInfo(vol)
@@ -551,7 +555,10 @@ func (p *IBMCloudProvider) lookupVolume(ctx context.Context, name string) (*prov
 	if p.config.VolumeID != "" {
 		volume, err := p.session.GetVolume(p.config.VolumeID)
 		if err == nil {
-			if volume != nil && volume.Name == nil {
+			if volume == nil {
+				return nil, fmt.Errorf("IBM lookup returned a nil volume")
+			}
+			if volume.Name == nil {
 				volume.Name = &name
 			}
 			return volume, nil
@@ -630,6 +637,16 @@ func (p *IBMCloudProvider) listVolumes(ctx context.Context, filters map[string]s
 	}
 }
 
+// checkOwner fails unless vol carries this driver's ownership tag for name.
+func checkOwner(vol *provider.Volume, name string) error {
+	if ownerName(vol) != name {
+		return fmt.Errorf("%w: %s lacks this driver's ownership tag", caaProvider.ErrVolumeAlreadyExists, name)
+	}
+	return nil
+}
+
+// checkOwnedVolume also requires the volume's settings to match. Used when
+// creating, so a retry only reuses a disk made with the same settings.
 func (p *IBMCloudProvider) checkOwnedVolume(vol *provider.Volume, name string) error {
 	owned := false
 	for _, tag := range vol.Tags {
@@ -805,7 +822,7 @@ func (p *IBMCloudProvider) CreateSnapshot(ctx context.Context, volumeID, snapsho
 	if err != nil {
 		return nil, fmt.Errorf("cannot find IBM volume for snapshot: %w", err)
 	}
-	if err := p.checkOwnedVolume(vol, volumeID); err != nil {
+	if err := checkOwner(vol, volumeID); err != nil {
 		return nil, err
 	}
 	if vol.VolumeID == "" {
@@ -883,7 +900,7 @@ func (p *IBMCloudProvider) ListSnapshots(ctx context.Context, volumeID string) (
 		if err != nil {
 			return nil, err
 		}
-		if err := p.checkOwnedVolume(vol, volumeID); err != nil {
+		if err := checkOwner(vol, volumeID); err != nil {
 			return nil, err
 		}
 		filters["source_volume.id"] = vol.VolumeID
@@ -972,7 +989,8 @@ func (p *IBMCloudProvider) CreateVolumeFromVolume(ctx context.Context, volumeID,
 	if err != nil {
 		return nil, err
 	}
-	if err := p.checkOwnedVolume(srcVol, sourceVolumeID); err != nil {
+	// The source is only read, so it needs ownership, not matching settings.
+	if err := checkOwner(srcVol, sourceVolumeID); err != nil {
 		return nil, err
 	}
 	srcInfo, err := volumeInfo(srcVol)
@@ -1000,7 +1018,10 @@ func (p *IBMCloudProvider) CreateVolumeFromVolume(ctx context.Context, volumeID,
 	}
 
 	if err := p.waitSnapshotReady(ctx, snapInfo.SnapshotID); err != nil {
-		cleanup()
+		// On a timeout keep the snapshot: the retry finds it by name.
+		if !errors.Is(err, context.DeadlineExceeded) {
+			cleanup()
+		}
 		return nil, fmt.Errorf("temp snapshot %s not ready: %w", tempName, err)
 	}
 	volInfo, err := p.createVolume(ctx, volumeID, sizeBytes, snapInfo.SnapshotID, sourceVolumeID)
