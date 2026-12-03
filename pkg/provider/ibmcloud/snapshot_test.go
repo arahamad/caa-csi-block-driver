@@ -391,6 +391,26 @@ func TestCreateVolumeFromVolume(t *testing.T) {
 	}
 }
 
+// The clone's StorageClass can differ from the source's (here another zone).
+func TestCreateVolumeFromVolumeWithOtherSettings(t *testing.T) {
+	p, s := snapshotTestProvider(t)
+	params := testParams()
+	params["zone"] = "us-south-2"
+	cfg, err := parseConfig(params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := &IBMCloudProvider{session: s, config: cfg}
+	if _, err := other.CreateVolumeFromVolume(context.TODO(), "pvc-clone", "pvc-src", 20*gib); err != nil {
+		t.Fatalf("clone of our own volume: %v", err)
+	}
+	// A source without our tag is still refused.
+	s.volumes[0].Tags = nil
+	if _, err := p.CreateVolumeFromVolume(context.TODO(), "pvc-clone-2", "pvc-src", 20*gib); !errors.Is(err, caa.ErrVolumeAlreadyExists) {
+		t.Fatalf("cloned a volume that is not ours: %v", err)
+	}
+}
+
 func TestCreateVolumeFromVolumeCleansUpOnFailure(t *testing.T) {
 	p, s := snapshotTestProvider(t)
 	s.createErr = errors.New("quota exceeded")

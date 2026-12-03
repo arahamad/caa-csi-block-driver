@@ -474,9 +474,9 @@ func (p *IBMCloudProvider) DeleteVolume(ctx context.Context, volumeID string) er
 		return err
 	}
 
-	// Cleanup needs verified ownership and identity, not a runnable volume.
-	// In particular, a failed create must not prevent an API deletion attempt.
-	if err := p.checkOwnedVolume(vol, volumeID); err != nil {
+	// Deleting needs ownership only: the settings in use can differ from the
+	// volume's when its record is lost.
+	if err := checkOwner(vol, volumeID); err != nil {
 		return err
 	}
 	if vol.VolumeID == "" {
@@ -503,7 +503,7 @@ func (p *IBMCloudProvider) GetVolumeInfo(ctx context.Context, volumeID string) (
 	if err != nil {
 		return nil, err
 	}
-	if err := p.checkOwnedVolume(vol, volumeID); err != nil {
+	if err := checkOwner(vol, volumeID); err != nil {
 		return nil, err
 	}
 	return volumeInfo(vol)
@@ -637,6 +637,16 @@ func (p *IBMCloudProvider) listVolumes(ctx context.Context, filters map[string]s
 	}
 }
 
+// checkOwner fails unless vol carries this driver's ownership tag for name.
+func checkOwner(vol *provider.Volume, name string) error {
+	if ownerName(vol) != name {
+		return fmt.Errorf("%w: %s lacks this driver's ownership tag", caaProvider.ErrVolumeAlreadyExists, name)
+	}
+	return nil
+}
+
+// checkOwnedVolume also requires the volume's settings to match. Used when
+// creating, so a retry only reuses a disk made with the same settings.
 func (p *IBMCloudProvider) checkOwnedVolume(vol *provider.Volume, name string) error {
 	owned := false
 	for _, tag := range vol.Tags {
@@ -812,7 +822,7 @@ func (p *IBMCloudProvider) CreateSnapshot(ctx context.Context, volumeID, snapsho
 	if err != nil {
 		return nil, fmt.Errorf("cannot find IBM volume for snapshot: %w", err)
 	}
-	if err := p.checkOwnedVolume(vol, volumeID); err != nil {
+	if err := checkOwner(vol, volumeID); err != nil {
 		return nil, err
 	}
 	if vol.VolumeID == "" {
@@ -890,7 +900,7 @@ func (p *IBMCloudProvider) ListSnapshots(ctx context.Context, volumeID string) (
 		if err != nil {
 			return nil, err
 		}
-		if err := p.checkOwnedVolume(vol, volumeID); err != nil {
+		if err := checkOwner(vol, volumeID); err != nil {
 			return nil, err
 		}
 		filters["source_volume.id"] = vol.VolumeID
@@ -979,7 +989,8 @@ func (p *IBMCloudProvider) CreateVolumeFromVolume(ctx context.Context, volumeID,
 	if err != nil {
 		return nil, err
 	}
-	if err := p.checkOwnedVolume(srcVol, sourceVolumeID); err != nil {
+	// The source is only read, so it needs ownership, not matching settings.
+	if err := checkOwner(srcVol, sourceVolumeID); err != nil {
 		return nil, err
 	}
 	srcInfo, err := volumeInfo(srcVol)
