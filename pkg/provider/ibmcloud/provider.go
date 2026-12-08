@@ -12,8 +12,10 @@ import (
 	"log"
 	"math"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"go.uber.org/zap"
 
@@ -34,6 +36,8 @@ var logger = log.New(log.Writer(), "[caa-csi/ibmcloud] ", log.LstdFlags|log.Lmsg
 var _ caaProvider.BlockVolumeProvider = (*IBMCloudProvider)(nil)
 var _ caaProvider.VolumeExpander = (*IBMCloudProvider)(nil)
 var _ caaProvider.VolumeRecoverer = (*IBMCloudProvider)(nil)
+var _ caaProvider.VolumeSnapshotter = (*IBMCloudProvider)(nil)
+var _ caaProvider.VolumeCloner = (*IBMCloudProvider)(nil)
 
 func init() {
 	// Register the ibmcloud provider with the CSI Driver factory
@@ -195,7 +199,8 @@ func parseConfig(params map[string]string) (Config, error) {
 		return Config{}, fmt.Errorf("encrypted=true requires encryptionKey; omit the key when encrypted=false")
 	}
 	for _, tag := range cfg.ExtraTags {
-		if strings.HasPrefix(tag, ownershipTagPrefix) || strings.HasPrefix(tag, configTagPrefix) {
+		if strings.HasPrefix(tag, ownershipTagPrefix) || strings.HasPrefix(tag, configTagPrefix) ||
+			strings.HasPrefix(tag, sourceSnapshotTagPrefix) || strings.HasPrefix(tag, sourceVolumeTagPrefix) {
 			return Config{}, fmt.Errorf("tag prefix %q is reserved for driver ownership", tag)
 		}
 	}
@@ -298,6 +303,12 @@ func resolveResourceGroup(explicit, configured string) (string, error) {
 
 // CreateVolume provisions a new VPC Block Volume using the ibmcloud-volume-vpc SDK.
 func (p *IBMCloudProvider) CreateVolume(ctx context.Context, volumeID string, sizeBytes int64) (*caaProvider.VolumeInfo, error) {
+	return p.createVolume(ctx, volumeID, sizeBytes, "", "")
+}
+
+// createVolume implements CreateVolume, optionally restoring from a snapshot
+// or tracking a cloned source volume.
+func (p *IBMCloudProvider) createVolume(ctx context.Context, volumeID string, sizeBytes int64, sourceSnapshotID, sourceVolumeID string) (*caaProvider.VolumeInfo, error) {
 	if p.config.Zone == "" {
 		return nil, fmt.Errorf("zone (or ibmZone) parameter is required to create a new volume")
 	}
@@ -309,7 +320,7 @@ func (p *IBMCloudProvider) CreateVolume(ctx context.Context, volumeID string, si
 	if err != nil {
 		return nil, err
 	}
-	if info, err := p.existingVolumeInfo(ctx, volumeID, allocated); err != nil || info != nil {
+	if info, err := p.existingVolumeInfo(ctx, volumeID, allocated, sourceSnapshotID, sourceVolumeID); err != nil || info != nil {
 		return info, err
 	}
 	sizeGB := int(allocated / gib)
@@ -319,6 +330,11 @@ func (p *IBMCloudProvider) CreateVolume(ctx context.Context, volumeID string, si
 
 	// Combine volume tagging
 	tags := []string{ownershipTagPrefix + volumeID, p.configTag()}
+	if sourceVolumeID != "" {
+		tags = append(tags, sourceVolumeTagPrefix+sourceVolumeID)
+	} else if sourceSnapshotID != "" {
+		tags = append(tags, sourceSnapshotTagPrefix+sourceSnapshotID)
+	}
 	tags = append(tags, p.config.ExtraTags...)
 
 	// Create volume request payload using community structures
@@ -346,6 +362,10 @@ func (p *IBMCloudProvider) CreateVolume(ctx context.Context, volumeID string, si
 		volRequest.ResourceGroup = &provider.ResourceGroup{
 			ID: p.config.ResourceGroup,
 		}
+	}
+
+	if sourceSnapshotID != "" {
+		volRequest.SnapshotID = sourceSnapshotID
 	}
 
 	// The parser retains IOPS only for custom and SDP profiles.
@@ -384,14 +404,20 @@ func (p *IBMCloudProvider) CreateVolume(ctx context.Context, volumeID string, si
 	if info.VolumeID != volumeID || info.SizeBytes < allocated {
 		return nil, fmt.Errorf("IBM create response does not match the requested name/capacity")
 	}
+	if sourceSnapshotID != "" {
+		info.Metadata["source-snapshot"] = sourceSnapshotID
+	}
+	if sourceVolumeID != "" {
+		info.Metadata["source-volume"] = sourceVolumeID
+	}
 	logger.Printf("Created IBM VPC Volume %s (vpc-id=%s)", volumeID, info.Path)
 	return info, nil
 }
 
 // existingVolumeInfo returns the already-provisioned volume for volumeID, or
 // nil, nil if it does not exist. It verifies that the volume matches the requested
-// capacity and configuration.
-func (p *IBMCloudProvider) existingVolumeInfo(ctx context.Context, volumeID string, allocated int64) (*caaProvider.VolumeInfo, error) {
+// capacity, configuration, and content source (snapshot or cloned volume).
+func (p *IBMCloudProvider) existingVolumeInfo(ctx context.Context, volumeID string, allocated int64, expectedSnapshotID, expectedSourceVolumeID string) (*caaProvider.VolumeInfo, error) {
 	vol, err := p.lookupVolume(ctx, volumeID)
 	if errors.Is(err, caaProvider.ErrVolumeNotFound) {
 		return nil, nil
@@ -402,12 +428,34 @@ func (p *IBMCloudProvider) existingVolumeInfo(ctx context.Context, volumeID stri
 	if err := p.checkOwnedVolume(vol, volumeID); err != nil {
 		return nil, err
 	}
+	// The source is recorded in tags; a clone's source volume wins over its
+	// temporary snapshot.
+	actualSnapID, actualSrcVolID := vol.SnapshotID, ""
+	for _, tag := range vol.Tags {
+		if strings.HasPrefix(tag, sourceSnapshotTagPrefix) {
+			actualSnapID = strings.TrimPrefix(tag, sourceSnapshotTagPrefix)
+		} else if strings.HasPrefix(tag, sourceVolumeTagPrefix) {
+			actualSrcVolID = strings.TrimPrefix(tag, sourceVolumeTagPrefix)
+		}
+	}
+	if actualSrcVolID != "" {
+		actualSnapID = ""
+	}
+	if actualSnapID != expectedSnapshotID || actualSrcVolID != expectedSourceVolumeID {
+		return nil, fmt.Errorf("%w: volume %s exists with incompatible content source", caaProvider.ErrVolumeAlreadyExists, volumeID)
+	}
 	info, err := volumeInfo(vol)
 	if err != nil {
 		return nil, err
 	}
 	if info.SizeBytes < allocated {
 		return nil, fmt.Errorf("%w: %s is smaller than requested", caaProvider.ErrVolumeAlreadyExists, volumeID)
+	}
+	if expectedSnapshotID != "" {
+		info.Metadata["source-snapshot"] = expectedSnapshotID
+	}
+	if expectedSourceVolumeID != "" {
+		info.Metadata["source-volume"] = expectedSourceVolumeID
 	}
 	return info, nil
 }
@@ -458,9 +506,11 @@ func (p *IBMCloudProvider) GetVolumeInfo(ctx context.Context, volumeID string) (
 }
 
 const (
-	gib                int64 = 1024 * 1024 * 1024
-	ownershipTagPrefix       = "caa-csi-volume-id:"
-	configTagPrefix          = "caa-csi-config:"
+	gib                     int64 = 1024 * 1024 * 1024
+	ownershipTagPrefix            = "caa-csi-volume-id:"
+	configTagPrefix               = "caa-csi-config:"
+	sourceSnapshotTagPrefix       = "caa-csi-source-snapshot:"
+	sourceVolumeTagPrefix         = "caa-csi-source-volume:"
 )
 
 // Persist the requested settings the pinned SDK omits from its returned model
@@ -730,4 +780,369 @@ func (p *IBMCloudProvider) ListManagedVolumes(ctx context.Context) ([]*caaProvid
 	}
 
 	return vols, nil
+}
+
+// Snapshot readiness polling used when an operation needs a stable snapshot
+// (e.g. cloning a volume through a temporary snapshot).
+var snapshotPollInterval = 5 * time.Second
+
+const snapshotReadyTimeout = 5 * time.Minute
+
+// The pinned SDK's snapshot model drops names and tags, so snapshots are
+// identified as follows:
+//   - CSI snapshot IDs returned to Kubernetes are the native IBM snapshot IDs.
+//   - A CSI snapshot name is resolved with the server-side exact-name filter.
+//   - The source CSI volume name is recovered from the source volume's
+//     ownership tag; snapshots whose source volume is gone cannot be attributed.
+
+// CreateSnapshot creates a VPC snapshot named snapshotID from the CSI volume volumeID.
+// It does not wait for the snapshot to become stable; ReadyToUse reports its state.
+func (p *IBMCloudProvider) CreateSnapshot(ctx context.Context, volumeID, snapshotID string) (*caaProvider.SnapshotInfo, error) {
+	if snapshotID == "" {
+		return nil, fmt.Errorf("%w: empty snapshot name", caaProvider.ErrInvalidParameters)
+	}
+	vol, err := p.lookupVolume(ctx, volumeID)
+	if err != nil {
+		return nil, fmt.Errorf("cannot find IBM volume for snapshot: %w", err)
+	}
+	if err := p.checkOwnedVolume(vol, volumeID); err != nil {
+		return nil, err
+	}
+	if vol.VolumeID == "" {
+		return nil, fmt.Errorf("IBM volume has no native ID")
+	}
+
+	existing, err := p.findSnapshotByName(ctx, snapshotID)
+	if err != nil {
+		return nil, err
+	}
+	if existing != nil {
+		if existing.VolumeID != vol.VolumeID {
+			return nil, fmt.Errorf("%w: snapshot %s exists for a different source volume", caaProvider.ErrVolumeAlreadyExists, snapshotID)
+		}
+		return snapshotInfo(existing, volumeID), nil
+	}
+
+	logger.Printf("Creating IBM VPC snapshot %s from volume %s (vpc-id=%s)", snapshotID, volumeID, vol.VolumeID)
+	snap, err := p.session.CreateSnapshot(vol.VolumeID, provider.SnapshotParameters{
+		Name:          snapshotID,
+		ResourceGroup: p.config.ResourceGroup,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to CreateSnapshot via ibmcloud-volume-vpc SDK: %w", err)
+	}
+	if snap == nil || snap.SnapshotID == "" {
+		return nil, fmt.Errorf("incomplete IBM snapshot response")
+	}
+	return snapshotInfo(snap, volumeID), nil
+}
+
+// DeleteSnapshot deletes a snapshot by native ID, never by name, and only if
+// this driver owns it. A snapshot that does not exist is not an error.
+func (p *IBMCloudProvider) DeleteSnapshot(ctx context.Context, snapshotID string) error {
+	snap, err := p.snapshotByID(snapshotID)
+	if err != nil {
+		return fmt.Errorf("failed to look up snapshot %s for deletion: %w", snapshotID, err)
+	}
+	if snap == nil {
+		logger.Printf("Snapshot %s not found, nothing to delete (idempotent)", snapshotID)
+		return nil
+	}
+	// Snapshots cannot be tagged, so ownership is read from the source volume.
+	// A deleted source volume passes.
+	if snap.VolumeID != "" {
+		vol, err := p.session.GetVolume(snap.VolumeID)
+		if err != nil && !isNotFound(err) {
+			return fmt.Errorf("checking the source volume of snapshot %s: %w", snapshotID, err)
+		}
+		if err == nil && vol != nil && ownerName(vol) == "" {
+			return fmt.Errorf("%w: snapshot %s was not created by this driver", caaProvider.ErrInvalidParameters, snapshotID)
+		}
+	}
+
+	logger.Printf("Deleting IBM VPC snapshot %s (vpc-id=%s)", snapshotID, snap.SnapshotID)
+	if err := p.session.DeleteSnapshot(&provider.Snapshot{SnapshotID: snap.SnapshotID}); err != nil {
+		if isNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("failed to DeleteSnapshot via ibmcloud-volume-vpc SDK: %w", err)
+	}
+	return nil
+}
+
+// ListSnapshots lists snapshots of the CSI volume volumeID, or, when volumeID is
+// empty, all snapshots in the configured resource group whose source volume is
+// owned by this driver.
+func (p *IBMCloudProvider) ListSnapshots(ctx context.Context, volumeID string) ([]*caaProvider.SnapshotInfo, error) {
+	filters := map[string]string{"resource_group.id": p.config.ResourceGroup}
+	if volumeID != "" {
+		vol, err := p.lookupVolume(ctx, volumeID)
+		if errors.Is(err, caaProvider.ErrVolumeNotFound) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		if err := p.checkOwnedVolume(vol, volumeID); err != nil {
+			return nil, err
+		}
+		filters["source_volume.id"] = vol.VolumeID
+	}
+
+	snaps, err := p.listSnapshots(ctx, filters)
+	if err != nil {
+		return nil, err
+	}
+	sourceNames := map[string]string{}
+	var infos []*caaProvider.SnapshotInfo
+	for _, snap := range snaps {
+		sourceName := volumeID
+		if sourceName == "" {
+			if sourceName, err = p.sourceVolumeName(snap.VolumeID, sourceNames); err != nil {
+				return nil, err
+			}
+			if sourceName == "" {
+				continue // Not provably ours.
+			}
+		}
+		infos = append(infos, snapshotInfo(snap, sourceName))
+	}
+	return infos, nil
+}
+
+// FindSnapshot looks up a snapshot by CSI snapshot name or native ID.
+// Returns nil, nil if the snapshot does not exist.
+func (p *IBMCloudProvider) FindSnapshot(ctx context.Context, snapshotID string) (*caaProvider.SnapshotInfo, error) {
+	if snapshotID == "" {
+		return nil, fmt.Errorf("%w: empty snapshot ID", caaProvider.ErrInvalidParameters)
+	}
+	snap, err := p.findSnapshotByName(ctx, snapshotID)
+	if err == nil && snap == nil {
+		snap, err = p.snapshotByID(snapshotID)
+	}
+	if err != nil || snap == nil {
+		return nil, err
+	}
+	sourceName, err := p.sourceVolumeName(snap.VolumeID, map[string]string{})
+	if err != nil {
+		return nil, err
+	}
+	return snapshotInfo(snap, sourceName), nil
+}
+
+// CreateVolumeFromSnapshot restores a new volume from an existing snapshot.
+func (p *IBMCloudProvider) CreateVolumeFromSnapshot(ctx context.Context, volumeID, snapshotID string, sizeBytes int64) (*caaProvider.VolumeInfo, error) {
+	if volumeID == "" {
+		return nil, fmt.Errorf("%w: empty volume name", caaProvider.ErrInvalidParameters)
+	}
+	allocated, err := p.NormalizeCapacity(sizeBytes)
+	if err != nil {
+		return nil, err
+	}
+	snap, err := p.snapshotByID(snapshotID)
+	if err != nil {
+		return nil, err
+	}
+	if snap == nil {
+		return nil, fmt.Errorf("snapshot %s not found", snapshotID)
+	}
+	if !snap.ReadyToUse {
+		return nil, fmt.Errorf("IBM snapshot %s is not ready; retry later", snap.SnapshotID)
+	}
+	if snap.SnapshotSize > allocated {
+		return nil, fmt.Errorf("%w: volume size is smaller than snapshot %s", caaProvider.ErrInvalidParameters, snap.SnapshotID)
+	}
+	return p.createVolume(ctx, volumeID, sizeBytes, snap.SnapshotID, "")
+}
+
+// CreateVolumeFromVolume clones a volume by taking a temporary snapshot of the
+// source, restoring a new volume from it, and deleting the temporary snapshot.
+func (p *IBMCloudProvider) CreateVolumeFromVolume(ctx context.Context, volumeID, sourceVolumeID string, sizeBytes int64) (*caaProvider.VolumeInfo, error) {
+	if volumeID == "" {
+		return nil, fmt.Errorf("%w: empty volume name", caaProvider.ErrInvalidParameters)
+	}
+	if sourceVolumeID == "" {
+		return nil, fmt.Errorf("%w: empty source volume name", caaProvider.ErrInvalidParameters)
+	}
+	allocated, err := p.NormalizeCapacity(sizeBytes)
+	if err != nil {
+		return nil, err
+	}
+	srcVol, err := p.lookupVolume(ctx, sourceVolumeID)
+	if err != nil {
+		return nil, err
+	}
+	if err := p.checkOwnedVolume(srcVol, sourceVolumeID); err != nil {
+		return nil, err
+	}
+	srcInfo, err := volumeInfo(srcVol)
+	if err != nil {
+		return nil, err
+	}
+	if srcInfo.SizeBytes > allocated {
+		return nil, fmt.Errorf("%w: requested size %d is smaller than source volume size %d", caaProvider.ErrInvalidParameters, allocated, srcInfo.SizeBytes)
+	}
+
+	if info, err := p.existingVolumeInfo(ctx, volumeID, allocated, "", sourceVolumeID); err != nil || info != nil {
+		return info, err
+	}
+
+	tempName := "clone-" + volumeID
+	logger.Printf("Cloning volume %s -> %s via temporary snapshot %s", sourceVolumeID, volumeID, tempName)
+	snapInfo, err := p.CreateSnapshot(ctx, sourceVolumeID, tempName)
+	if err != nil {
+		return nil, fmt.Errorf("creating temp snapshot for clone: %w", err)
+	}
+	cleanup := func() {
+		if err := p.DeleteSnapshot(ctx, snapInfo.SnapshotID); err != nil {
+			logger.Printf("WARNING: failed to clean up temp clone snapshot %s: %v", tempName, err)
+		}
+	}
+
+	if err := p.waitSnapshotReady(ctx, snapInfo.SnapshotID); err != nil {
+		cleanup()
+		return nil, fmt.Errorf("temp snapshot %s not ready: %w", tempName, err)
+	}
+	volInfo, err := p.createVolume(ctx, volumeID, sizeBytes, snapInfo.SnapshotID, sourceVolumeID)
+	if err != nil {
+		cleanup()
+		return nil, fmt.Errorf("creating volume from temp snapshot: %w", err)
+	}
+	cleanup()
+	return volInfo, nil
+}
+
+func (p *IBMCloudProvider) waitSnapshotReady(ctx context.Context, nativeID string) error {
+	ctx, cancel := context.WithTimeout(ctx, snapshotReadyTimeout)
+	defer cancel()
+	for {
+		snap, err := p.session.GetSnapshot(nativeID)
+		if err != nil {
+			return err
+		}
+		if snap != nil && snap.ReadyToUse {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(snapshotPollInterval):
+		}
+	}
+}
+
+// prefix of the form r<digits>- (e.g. "r006-", "r010-").
+var ibmNativeIDRegexp = regexp.MustCompile(`^r\d+-`)
+
+// snapshotByID returns the snapshot with native ID id, or nil, nil if there is none.
+func (p *IBMCloudProvider) snapshotByID(id string) (*provider.Snapshot, error) {
+	if id == "" {
+		return nil, fmt.Errorf("%w: empty snapshot ID", caaProvider.ErrInvalidParameters)
+	}
+	// Only call GetSnapshot when id is a IBM resourceID.
+	if !ibmNativeIDRegexp.MatchString(id) {
+		return nil, nil
+	}
+	// The SDK reports every GetSnapshot failure as "snapshot ID not found";
+	// only the embedded backend error distinguishes a real absence.
+	snap, err := p.session.GetSnapshot(id)
+	if err != nil {
+		if isNotFound(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("looking up IBM snapshot %s: %w", id, err)
+	}
+	return snap, nil
+}
+
+// findSnapshotByName uses the server-side exact-name filter. Returns nil, nil if absent.
+func (p *IBMCloudProvider) findSnapshotByName(ctx context.Context, name string) (*provider.Snapshot, error) {
+	snaps, err := p.listSnapshots(ctx, map[string]string{"name": name})
+	if err != nil {
+		return nil, err
+	}
+	if len(snaps) > 1 {
+		return nil, fmt.Errorf("%w: ambiguous snapshot name %s", caaProvider.ErrVolumeAlreadyExists, name)
+	}
+	if len(snaps) == 0 {
+		return nil, nil
+	}
+	return snaps[0], nil
+}
+
+func (p *IBMCloudProvider) listSnapshots(ctx context.Context, filters map[string]string) ([]*provider.Snapshot, error) {
+	var snaps []*provider.Snapshot
+	seen := map[string]bool{}
+	for start := ""; ; {
+		if seen[start] {
+			return nil, fmt.Errorf("IBM snapshot list returned a repeated pagination token")
+		}
+		seen[start] = true
+		page, err := p.session.ListSnapshots(100, start, filters)
+		if err != nil {
+			return nil, fmt.Errorf("listing IBM snapshots: %w", err)
+		}
+		if page == nil {
+			return nil, fmt.Errorf("IBM snapshot list returned a nil response")
+		}
+		for _, snap := range page.Snapshots {
+			if snap != nil {
+				snaps = append(snaps, snap)
+			}
+		}
+		if page.Next == "" {
+			return snaps, nil
+		}
+		start = page.Next
+	}
+}
+
+// sourceVolumeName maps a native volume ID to the CSI volume name recorded in
+// its ownership tag. It returns "" if the volume is gone or not owned by this
+// driver. Results are memoised in cache.
+func (p *IBMCloudProvider) sourceVolumeName(nativeID string, cache map[string]string) (string, error) {
+	if nativeID == "" {
+		return "", nil
+	}
+	if name, ok := cache[nativeID]; ok {
+		return name, nil
+	}
+	name := ""
+	vol, err := p.session.GetVolume(nativeID)
+	switch {
+	case err == nil && vol != nil:
+		name = ownerName(vol)
+	case err != nil && !isNotFound(err):
+		return "", fmt.Errorf("resolving snapshot source volume %s: %w", nativeID, err)
+	}
+	cache[nativeID] = name
+	return name, nil
+}
+
+// ownerName returns the CSI volume name from vol's ownership tag, or "" if none or several.
+func ownerName(vol *provider.Volume) string {
+	name := ""
+	for _, tag := range vol.Tags {
+		if strings.HasPrefix(tag, ownershipTagPrefix) {
+			if name != "" {
+				return "" // ambiguous ownership
+			}
+			name = strings.TrimPrefix(tag, ownershipTagPrefix)
+		}
+	}
+	return name
+}
+
+func snapshotInfo(snap *provider.Snapshot, sourceVolumeName string) *caaProvider.SnapshotInfo {
+	var created int64
+	if !snap.SnapshotCreationTime.IsZero() {
+		created = snap.SnapshotCreationTime.Unix()
+	}
+	return &caaProvider.SnapshotInfo{
+		SnapshotID:     snap.SnapshotID,
+		SourceVolumeID: sourceVolumeName,
+		SizeBytes:      snap.SnapshotSize,
+		CreationTime:   created,
+		ReadyToUse:     snap.ReadyToUse,
+	}
 }

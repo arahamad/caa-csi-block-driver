@@ -20,6 +20,7 @@ import (
 
 type fakeSession struct {
 	provider.Session
+	fakeSnapshots
 	volumes            []*provider.Volume
 	listErr, createErr error
 	getVolumeErr       error
