@@ -4,6 +4,8 @@
 package driver
 
 import (
+	"strings"
+
 	"github.com/container-storage-interface/spec/lib/go/csi"
 )
 
@@ -42,27 +44,85 @@ func applyTopologyParams(params map[string]string, req *csi.TopologyRequirement)
 		return
 	}
 
-	zone := topologyValue(req, topologyZoneKeys)
-	if zone == "" || zone == ignoredTopologyZone {
-		return
-	}
-
 	switch provider {
 	case "aws":
+		zone := topologyValue(req, topologyZoneKeys)
+		if zone == "" || zone == ignoredTopologyZone {
+			return
+		}
 		if params["awsAvailabilityZone"] == "" {
 			params["awsAvailabilityZone"] = zone
 		}
 	case "ibmcloud":
-		if params["zone"] == "" && params["ibmZone"] == "" {
-			params["zone"] = zone
-		}
-		if params["region"] == "" && params["ibmRegion"] == "" {
-			region := topologyValue(req, topologyRegionKeys)
-			if region != "" {
-				params["region"] = region
+		applyIBMCloudTopologyParams(params, req)
+	}
+}
+
+func applyIBMCloudTopologyParams(params map[string]string, req *csi.TopologyRequirement) {
+	currentZone := firstNonEmpty(params["zone"], params["ibmZone"])
+	currentRegion := firstNonEmpty(params["region"], params["ibmRegion"])
+
+	if currentZone != "" && currentRegion != "" {
+		return
+	}
+
+	matchedZone, matchedRegion := findMatchingTopology(req, currentZone, currentRegion)
+
+	if currentZone == "" && matchedZone != "" && matchedZone != ignoredTopologyZone {
+		params["zone"] = matchedZone
+	}
+	if currentRegion == "" && matchedRegion != "" {
+		params["region"] = matchedRegion
+	}
+}
+
+func findMatchingTopology(req *csi.TopologyRequirement, filterZone, filterRegion string) (zone, region string) {
+	if req == nil {
+		return "", ""
+	}
+
+	search := func(topos []*csi.Topology) (string, string) {
+		for _, topo := range topos {
+			if topo == nil {
+				continue
+			}
+			segs := topo.GetSegments()
+			z := segmentValue(segs, topologyZoneKeys)
+			r := segmentValue(segs, topologyRegionKeys)
+
+			if filterZone != "" && z != filterZone {
+				continue
+			}
+			if filterRegion != "" && r != filterRegion {
+				continue
+			}
+
+			if r == "" && z != "" && strings.Contains(z, "-") {
+				if lastHyphen := strings.LastIndex(z, "-"); lastHyphen > 0 {
+					r = z[:lastHyphen]
+				}
+			}
+
+			if z != "" || r != "" {
+				return z, r
 			}
 		}
+		return "", ""
 	}
+
+	if z, r := search(req.GetPreferred()); z != "" || r != "" {
+		return z, r
+	}
+	return search(req.GetRequisite())
+}
+
+func segmentValue(segs map[string]string, keys []string) string {
+	for _, key := range keys {
+		if v := segs[key]; v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 func topologyValue(req *csi.TopologyRequirement, keys []string) string {

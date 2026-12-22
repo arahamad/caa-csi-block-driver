@@ -130,6 +130,102 @@ func TestApplyTopologyParamsSkipsNonAWS(t *testing.T) {
 	}
 }
 
+func TestApplyTopologyParamsIBMCloudMatchingRegionForExplicitZone(t *testing.T) {
+	t.Parallel()
+
+	// StorageClass specifies zone: us-south-1, but no region.
+	// Topology requirements list us-east first, then us-south.
+	req := &csi.TopologyRequirement{
+		Preferred: []*csi.Topology{
+			{
+				Segments: map[string]string{
+					"ibm-cloud.kubernetes.io/zone":   "us-east-1",
+					"ibm-cloud.kubernetes.io/region": "us-east",
+				},
+			},
+			{
+				Segments: map[string]string{
+					"ibm-cloud.kubernetes.io/zone":   "us-south-1",
+					"ibm-cloud.kubernetes.io/region": "us-south",
+				},
+			},
+		},
+	}
+
+	params := cloneParams(map[string]string{
+		"cloudProvider": "ibmcloud",
+		"zone":          "us-south-1",
+	})
+	applyTopologyParams(params, req)
+
+	if params["zone"] != "us-south-1" {
+		t.Fatalf("expected zone us-south-1, got %q", params["zone"])
+	}
+	if params["region"] != "us-south" {
+		t.Fatalf("expected region us-south to match explicit zone, got %q", params["region"])
+	}
+}
+
+func TestApplyTopologyParamsIBMCloudMatchingZoneForExplicitRegion(t *testing.T) {
+	t.Parallel()
+
+	req := &csi.TopologyRequirement{
+		Preferred: []*csi.Topology{
+			{
+				Segments: map[string]string{
+					"ibm-cloud.kubernetes.io/zone":   "us-east-1",
+					"ibm-cloud.kubernetes.io/region": "us-east",
+				},
+			},
+			{
+				Segments: map[string]string{
+					"ibm-cloud.kubernetes.io/zone":   "us-south-1",
+					"ibm-cloud.kubernetes.io/region": "us-south",
+				},
+			},
+		},
+	}
+
+	params := cloneParams(map[string]string{
+		"cloudProvider": "ibmcloud",
+		"region":        "us-south",
+	})
+	applyTopologyParams(params, req)
+
+	if params["region"] != "us-south" {
+		t.Fatalf("expected region us-south, got %q", params["region"])
+	}
+	if params["zone"] != "us-south-1" {
+		t.Fatalf("expected zone us-south-1 to match explicit region, got %q", params["zone"])
+	}
+}
+
+func TestApplyTopologyParamsIBMCloudDeriveRegionFromZone(t *testing.T) {
+	t.Parallel()
+
+	req := &csi.TopologyRequirement{
+		Preferred: []*csi.Topology{
+			{
+				Segments: map[string]string{
+					"ibm-cloud.kubernetes.io/zone": "us-south-2",
+				},
+			},
+		},
+	}
+
+	params := cloneParams(map[string]string{
+		"cloudProvider": "ibmcloud",
+	})
+	applyTopologyParams(params, req)
+
+	if params["zone"] != "us-south-2" {
+		t.Fatalf("expected zone us-south-2, got %q", params["zone"])
+	}
+	if params["region"] != "us-south" {
+		t.Fatalf("expected derived region us-south, got %q", params["region"])
+	}
+}
+
 func TestAccessibleTopology(t *testing.T) {
 	t.Parallel()
 

@@ -140,6 +140,24 @@ func parseConfig(params map[string]string) (Config, error) {
 		return Config{}, fmt.Errorf("region and zone must be explicitly configured")
 	}
 
+	validRegions := map[string]bool{
+		"us-south": true,
+		"us-east":  true,
+		"eu-de":    true,
+		"eu-gb":    true,
+		"eu-es":    true,
+		"jp-tok":   true,
+		"jp-osa":   true,
+		"au-syd":   true,
+		"ca-tor":   true,
+		"br-sao":   true,
+		"in-che":   true,
+		"in-mum":   true,
+	}
+	if !validRegions[cfg.Region] {
+		return Config{}, fmt.Errorf("unsupported region: %q", cfg.Region)
+	}
+
 	validProfiles := map[string]bool{
 		"general-purpose": true,
 		"5iops-tier":      true,

@@ -370,6 +370,7 @@ func TestParseConfig(t *testing.T) {
 		})
 	}
 	for _, change := range []map[string]string{
+		{"region": "attacker.com"}, {"region": "invalid-region", "zone": "invalid-region-1"},
 		{"zone": "us-east-1"}, {"profile": "unsupported"}, {"profile": "custom"},
 		{"profile": "custom", "iops": "-1"}, {"iops": "5000"}, {"encrypted": "maybe"},
 		{"encrypted": "true"}, {"encryptionKey": "key"}, {"tags": ownershipTagPrefix + "someone-else"},
@@ -400,16 +401,77 @@ func TestResolveResourceGroup(t *testing.T) {
 
 func TestNormalizeCapacity(t *testing.T) {
 	p, _ := testProvider(t)
-	for _, tc := range []struct{ in, want int64 }{{0, 10 * gib}, {1, 10 * gib}, {10 * gib, 10 * gib}, {20*gib + 1, 21 * gib}, {20 * gib, 20 * gib}} {
-		got, err := p.NormalizeCapacity(tc.in)
-		if err != nil || got != tc.want {
-			t.Errorf("%d: got %d, %v", tc.in, got, err)
-		}
+
+	type testCase struct {
+		name       string
+		profile    string
+		inputBytes int64
+		wantBytes  int64
+		wantErr    bool
 	}
-	for _, in := range []int64{-1, math.MaxInt64} {
-		if _, err := p.NormalizeCapacity(in); err == nil {
-			t.Errorf("accepted %d", in)
-		}
+
+	tests := []testCase{
+		{
+			name:       "zero bytes defaults to 10 GiB",
+			profile:    "general-purpose",
+			inputBytes: 0,
+			wantBytes:  10 * gib,
+		},
+		{
+			name:       "1 GiB rounded up to minimum 10 GiB",
+			profile:    "general-purpose",
+			inputBytes: 1 * gib,
+			wantBytes:  10 * gib,
+		},
+		{
+			name:       "exact 10 GiB remains 10 GiB",
+			profile:    "general-purpose",
+			inputBytes: 10 * gib,
+			wantBytes:  10 * gib,
+		},
+		{
+			name:       "20 GiB exact remains 20 GiB",
+			profile:    "general-purpose",
+			inputBytes: 20 * gib,
+			wantBytes:  20 * gib,
+		},
+		{
+			name:       "20 GiB + 1 byte rounds up to 21 GiB",
+			profile:    "general-purpose",
+			inputBytes: 20*gib + 1,
+			wantBytes:  21 * gib,
+		},
+		{
+			name:       "SDP profile allows 1 GiB minimum",
+			profile:    "sdp",
+			inputBytes: 1 * gib,
+			wantBytes:  1 * gib,
+		},
+		{
+			name:       "negative capacity rejected",
+			profile:    "general-purpose",
+			inputBytes: -1,
+			wantErr:    true,
+		},
+		{
+			name:       "overflow capacity rejected",
+			profile:    "general-purpose",
+			inputBytes: math.MaxInt64,
+			wantErr:    true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p.config.Profile = tc.profile
+			gotBytes, err := p.NormalizeCapacity(tc.inputBytes)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("NormalizeCapacity(%d) error = %v, wantErr = %v", tc.inputBytes, err, tc.wantErr)
+			}
+			if gotBytes != tc.wantBytes {
+				t.Fatalf("NormalizeCapacity(%d) = %d bytes, want %d bytes", tc.inputBytes, gotBytes, tc.wantBytes)
+			}
+		})
 	}
 }
 

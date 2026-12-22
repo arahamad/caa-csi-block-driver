@@ -117,14 +117,25 @@ func (cs *controllerServer) CreateVolume(ctx context.Context, req *csi.CreateVol
 	}
 
 	capacity := req.GetCapacityRange().GetRequiredBytes()
+	if capacity < 0 {
+		return nil, status.Error(codes.InvalidArgument, "required_bytes cannot be negative")
+	}
 	if capacity == 0 {
 		capacity = 1073741824 // default 1 GiB
 	}
+	limit := req.GetCapacityRange().GetLimitBytes()
+	if limit < 0 {
+		return nil, status.Error(codes.InvalidArgument, "limit_bytes cannot be negative")
+	}
+	if limit > 0 && limit < capacity {
+		return nil, status.Errorf(codes.InvalidArgument, "limit_bytes (%d) cannot be less than required_bytes (%d)", limit, capacity)
+	}
 
 	if rec, err := cs.store.Load(req.GetName()); err == nil {
-		if rec.CapacityBytes != 0 && rec.CapacityBytes != capacity {
+		if rec.CapacityBytes != 0 && (rec.CapacityBytes < capacity || (limit > 0 && rec.CapacityBytes > limit)) {
 			return nil, status.Errorf(codes.AlreadyExists,
-				"volume %s already exists with different capacity (%d != %d)", req.GetName(), rec.CapacityBytes, capacity)
+				"volume %s already exists with capacity %d bytes (outside requested range [%d, %d])",
+				req.GetName(), rec.CapacityBytes, capacity, limit)
 		}
 		csLogger.Printf("CreateVolume: %s already exists, returning existing", req.GetName())
 		volumeCtx := map[string]string{"cloudProvider": rec.Provider}
@@ -193,16 +204,25 @@ func (cs *controllerServer) CreateVolume(ctx context.Context, req *csi.CreateVol
 		return nil, status.Errorf(codes.Internal, "provider.CreateVolume failed: %v", err)
 	}
 
+	actualCapacity := volInfo.SizeBytes
+	if actualCapacity == 0 {
+		actualCapacity = capacity
+	}
+	if limit > 0 && actualCapacity > limit {
+		return nil, status.Errorf(codes.OutOfRange,
+			"created volume capacity (%d bytes) exceeds requested limit_bytes (%d bytes)", actualCapacity, limit)
+	}
+
 	if err := cs.store.Save(&volumeRecord{
 		VolumeID:      req.GetName(),
 		Provider:      volInfo.Provider,
 		Path:          volInfo.Path,
-		CapacityBytes: capacity,
+		CapacityBytes: actualCapacity,
 		Params:        params,
 	}); err != nil {
 		csLogger.Printf("failed to persist volume record for %s: %v (volume created in cloud but record may be lost)", req.GetName(), err)
 	}
-	csLogger.Printf("CreateVolume: %s (provider=%s, path=%s)", req.GetName(), volInfo.Provider, volInfo.Path)
+	csLogger.Printf("CreateVolume: %s (provider=%s, path=%s, size=%d)", req.GetName(), volInfo.Provider, volInfo.Path, actualCapacity)
 
 	volumeCtx := map[string]string{
 		"cloudProvider": volInfo.Provider,
@@ -216,7 +236,7 @@ func (cs *controllerServer) CreateVolume(ctx context.Context, req *csi.CreateVol
 
 	vol := &csi.Volume{
 		VolumeId:           req.GetName(),
-		CapacityBytes:      capacity,
+		CapacityBytes:      actualCapacity,
 		VolumeContext:      volumeCtx,
 		AccessibleTopology: accessibleTopology(params),
 	}
