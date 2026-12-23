@@ -8,6 +8,7 @@ import (
 	"errors"
 	"math"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/IBM/ibmcloud-volume-interface/lib/provider"
@@ -28,6 +29,7 @@ type fakeSession struct {
 	creates, deletes   int
 	expands            int
 	lastFilters        map[string]string
+	deletePanic        bool
 }
 
 func (s *fakeSession) ListVolumes(_ int, start string, filters map[string]string) (*provider.VolumeList, error) {
@@ -131,6 +133,9 @@ func (s *fakeSession) CreateVolume(v provider.Volume) (*provider.Volume, error) 
 
 func (s *fakeSession) DeleteVolume(v *provider.Volume) error {
 	s.deletes++
+	if s.deletePanic {
+		panic("simulated SDK transport type-assertion panic")
+	}
 	for i, existing := range s.volumes {
 		if existing.VolumeID == v.VolumeID {
 			s.volumes = append(s.volumes[:i], s.volumes[i+1:]...)
@@ -294,6 +299,37 @@ func TestDeleteWithRecordedNativeIDLookupErrors(t *testing.T) {
 	}
 }
 
+func TestDeleteVolumeSDKPanicRecovery(t *testing.T) {
+	p, s := testProvider(t)
+	if _, err := p.CreateVolume(context.TODO(), "pvc-panic-test", 20*gib); err != nil {
+		t.Fatal(err)
+	}
+
+	s.deletePanic = true
+	err := p.DeleteVolume(context.TODO(), "pvc-panic-test")
+	if err == nil || !strings.Contains(err.Error(), "recovered from SDK panic") {
+		t.Fatalf("expected recovered panic error, got: %v", err)
+	}
+}
+
+func TestListVolumesHonorsContextDeadline(t *testing.T) {
+	p, s := testProvider(t)
+	// Setup pagination that never ends unless context is checked
+	v := &provider.Volume{VolumeID: "r006-vol"}
+	s.pages = map[string]*provider.VolumeList{
+		"":     {Volumes: []*provider.Volume{v}, Next: "page2"},
+		"page2": {Volumes: []*provider.Volume{v}, Next: "page3"},
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // pre-cancelled context
+
+	_, err := p.listVolumes(ctx, nil)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled error, got: %v", err)
+	}
+}
+
 func TestPinnedSDKResponseShape(t *testing.T) {
 	p, s := testProvider(t)
 	s.createResult = func(v provider.Volume) *provider.Volume {
@@ -358,6 +394,15 @@ func TestParseConfig(t *testing.T) {
 	custom, err := parseConfig(aliases)
 	if err != nil || custom.Iops != "5000" || len(custom.ExtraTags) != 2 {
 		t.Fatalf("custom parsing: %+v, %v", custom, err)
+	}
+
+	priorityParams := testParams()
+	priorityParams["ibm-volume-id"] = "r006-stale"
+	priorityParams["cloud-volume-path"] = "r006-recorded-disk"
+	priorityConfig, err := parseConfig(priorityParams)
+	if err != nil || priorityConfig.VolumeID != "r006-recorded-disk" {
+		t.Fatalf("cloud-volume-path must take precedence over ibm-volume-id: got %q, want %q, err: %v",
+			priorityConfig.VolumeID, "r006-recorded-disk", err)
 	}
 	for _, key := range []string{"region", "zone", "resourceGroup"} {
 		t.Run("missing_"+key, func(t *testing.T) {
@@ -594,6 +639,51 @@ func TestRecoveryOwnershipAndPagination(t *testing.T) {
 	s.pages = map[string]*provider.VolumeList{"": nil}
 	if _, err := p.CreateVolume(context.TODO(), "pvc-new", 20*gib); err == nil {
 		t.Fatal("nil list treated as absence")
+	}
+}
+
+func TestRecoveryCustomStorageClassAndCMK(t *testing.T) {
+	p, s := testProvider(t)
+	// Create volume with custom profile, custom IOPS, and CMK encryption
+	customName := "pvc-encrypted-cmk"
+	vol := vpcProvider.FromProviderToLibVolume(&models.Volume{
+		ID:       "r006-custom-cmk",
+		Name:     customName,
+		Capacity: 50,
+		Status:   "available",
+		Zone:     &models.Zone{Name: "us-south-1"},
+		Profile:  &models.Profile{Name: "custom"},
+		Iops:     4000,
+		ResourceGroup: &models.ResourceGroup{ID: "rg-test"},
+		UserTags: []string{
+			ownershipTagPrefix + customName,
+			"caa-csi-config:custom-hash-that-differs-from-bootstrap",
+		},
+	}, zap.NewNop())
+	vol.VolumeEncryptionKey = &provider.VolumeEncryptionKey{CRN: "crn:v1:bluemix:public:kms:us-south:a/account:key:12345"}
+
+	s.volumes = append(s.volumes, vol)
+	s.pages = map[string]*provider.VolumeList{"": {Volumes: []*provider.Volume{vol}}}
+
+	vols, err := p.ListManagedVolumes(context.TODO())
+	if err != nil {
+		t.Fatalf("ListManagedVolumes failed: %v", err)
+	}
+	if len(vols) != 1 {
+		t.Fatalf("expected 1 recovered volume, got %d", len(vols))
+	}
+	recovered := vols[0]
+	if recovered.VolumeID != customName {
+		t.Fatalf("expected volume ID %q, got %q", customName, recovered.VolumeID)
+	}
+	if recovered.SizeBytes != 50*gib {
+		t.Fatalf("expected size %d, got %d", 50*gib, recovered.SizeBytes)
+	}
+	if recovered.Metadata["encrypted"] != "true" || recovered.Metadata["encryptionKey"] != "crn:v1:bluemix:public:kms:us-south:a/account:key:12345" {
+		t.Fatalf("expected CMK encryption metadata preserved, got: %+v", recovered.Metadata)
+	}
+	if recovered.Metadata["iops"] != "4000" || recovered.Metadata["profile"] != "custom" {
+		t.Fatalf("expected custom profile/iops metadata preserved, got: %+v", recovered.Metadata)
 	}
 }
 

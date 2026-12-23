@@ -118,9 +118,9 @@ func parseConfig(params map[string]string) (Config, error) {
 		}
 	}
 
-	volumeID := params["ibm-volume-id"]
+	volumeID := params["cloud-volume-path"]
 	if volumeID == "" {
-		volumeID = params["cloud-volume-path"]
+		volumeID = params["ibm-volume-id"]
 	}
 
 	cfg := Config{
@@ -431,7 +431,13 @@ func (p *IBMCloudProvider) existingVolumeInfo(ctx context.Context, volumeID stri
 }
 
 // DeleteVolume removes an IBM Cloud VPC Block Storage volume.
-func (p *IBMCloudProvider) DeleteVolume(ctx context.Context, volumeID string) error {
+func (p *IBMCloudProvider) DeleteVolume(ctx context.Context, volumeID string) (retErr error) {
+	defer func() {
+		if r := recover(); r != nil {
+			retErr = fmt.Errorf("recovered from SDK panic during DeleteVolume: %v", r)
+		}
+	}()
+
 	vol, err := p.lookupVolume(ctx, volumeID)
 	if errors.Is(err, caaProvider.ErrVolumeNotFound) {
 		return nil
@@ -579,6 +585,9 @@ func (p *IBMCloudProvider) listVolumes(ctx context.Context, filters map[string]s
 	var volumes []*provider.Volume
 	seen := map[string]bool{}
 	for start := ""; ; {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if seen[start] {
 			return nil, fmt.Errorf("IBM list returned a repeated pagination token")
 		}
@@ -598,14 +607,36 @@ func (p *IBMCloudProvider) listVolumes(ctx context.Context, filters map[string]s
 	}
 }
 
-func (p *IBMCloudProvider) checkOwnedVolume(vol *provider.Volume, name string) error {
-	owned := false
+func hasOwnershipTag(vol *provider.Volume, name string) bool {
+	if vol == nil {
+		return false
+	}
 	for _, tag := range vol.Tags {
 		if tag == ownershipTagPrefix+name {
-			owned = true
+			return true
 		}
 	}
-	if !owned {
+	return false
+}
+
+func ownerName(vol *provider.Volume) string {
+	if vol == nil {
+		return ""
+	}
+	name := ""
+	for _, tag := range vol.Tags {
+		if strings.HasPrefix(tag, ownershipTagPrefix) {
+			if name != "" {
+				return "" // Ambiguous if multiple ownership tags
+			}
+			name = strings.TrimPrefix(tag, ownershipTagPrefix)
+		}
+	}
+	return name
+}
+
+func (p *IBMCloudProvider) checkOwnedVolume(vol *provider.Volume, name string) error {
+	if !hasOwnershipTag(vol, name) {
 		return fmt.Errorf("%w: %s lacks this driver's ownership tag", caaProvider.ErrVolumeAlreadyExists, name)
 	}
 	configMatches := false
@@ -646,18 +677,30 @@ func volumeInfo(vol *provider.Volume) (*caaProvider.VolumeInfo, error) {
 		return nil, fmt.Errorf("IBM volume %s is not available (status=%q); retry later", vol.VolumeID, vol.Status)
 	}
 
+	metadata := map[string]string{
+		"cloud-volume-path": vol.VolumeID,
+		"cloud-provider":    "ibmcloud",
+		"ibm-volume-id":     vol.VolumeID,
+		"zone":              vol.Az,
+		"profile":           vol.Profile.Name,
+	}
+	if vol.ResourceGroup != nil && vol.ResourceGroup.ID != "" {
+		metadata["resourceGroup"] = vol.ResourceGroup.ID
+	}
+	if vol.VolumeEncryptionKey != nil && vol.VolumeEncryptionKey.CRN != "" {
+		metadata["encrypted"] = "true"
+		metadata["encryptionKey"] = vol.VolumeEncryptionKey.CRN
+	}
+	if vol.Iops != nil && *vol.Iops != "" {
+		metadata["iops"] = *vol.Iops
+	}
+
 	return &caaProvider.VolumeInfo{
 		VolumeID:  *vol.Name,
 		Path:      vol.VolumeID,
 		SizeBytes: int64(*vol.Capacity) * gib,
 		Provider:  "ibmcloud",
-		Metadata: map[string]string{
-			"cloud-volume-path": vol.VolumeID,
-			"cloud-provider":    "ibmcloud",
-			"ibm-volume-id":     vol.VolumeID,
-			"zone":              vol.Az,
-			"profile":           vol.Profile.Name,
-		},
+		Metadata:  metadata,
 	}, nil
 }
 
@@ -706,10 +749,15 @@ func (p *IBMCloudProvider) ExpandVolume(ctx context.Context, volumeID string, ne
 func (p *IBMCloudProvider) ListManagedVolumes(ctx context.Context) ([]*caaProvider.VolumeInfo, error) {
 	var vols []*caaProvider.VolumeInfo
 
-	cloudVolumes, err := p.listVolumes(ctx, map[string]string{
-		"resource_group.id": p.config.ResourceGroup,
-		"zone.name":         p.config.Zone,
-	})
+	filters := map[string]string{}
+	if p.config.ResourceGroup != "" {
+		filters["resource_group.id"] = p.config.ResourceGroup
+	}
+	if p.config.Zone != "" {
+		filters["zone.name"] = p.config.Zone
+	}
+
+	cloudVolumes, err := p.listVolumes(ctx, filters)
 	if err != nil {
 		return nil, fmt.Errorf("failed to ListVolumes: %w", err)
 	}
@@ -718,32 +766,20 @@ func (p *IBMCloudProvider) ListManagedVolumes(ctx context.Context) ([]*caaProvid
 		if vol == nil {
 			continue
 		}
+		name := ownerName(vol)
+		if name == "" {
+			continue
+		}
 		if vol.Name == nil {
-			name := ""
-			ambiguous := false
-			for _, tag := range vol.Tags {
-				if strings.HasPrefix(tag, ownershipTagPrefix) {
-					if name != "" {
-						ambiguous = true
-					}
-					name = strings.TrimPrefix(tag, ownershipTagPrefix)
-				}
-			}
-			if name == "" || ambiguous {
-				continue
-			}
 			vol.Name = &name
 		}
-
-		// A name containing '-' is NOT evidence of ownership. Never adopt an
-		// unrelated IBM disk, even if it shares our PVC naming convention.
-		if err := p.checkOwnedVolume(vol, *vol.Name); err != nil {
+		if !hasOwnershipTag(vol, name) {
 			continue
 		}
 		info, err := volumeInfo(vol)
 		if err != nil {
-			continue
-		} // Pending/failed disks are not usable records.
+			continue // Pending/failed disks are not usable records.
+		}
 		vols = append(vols, info)
 	}
 
